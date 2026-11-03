@@ -1,9 +1,8 @@
-﻿# i16xane.Radar
+# i16xane.Radar
 
 Map overlay plugin for ExileApi (Path of Exile): map outline, points of interest and animated paths to them.
-Плагин-радар для ExileApi: контур карты, точки интереса и анимированные пути до них.
 
-## Features / Возможности
+## Features
 
 - Map outline in 6 styles (glow, clean line, double line, dashed, embossed, silhouette) — rebuilt in the background, colours change instantly.
 - Paths on the map and in the world: 5 line styles, 5 animations, smoothing, corner rounding, fade near the player; stable while walking.
@@ -13,7 +12,7 @@ Map overlay plugin for ExileApi (Path of Exile): map outline, points of interest
 - Rename, recolour or hide standard targets (stored in `target_overrides.json`, `targets.json` stays untouched).
 - Russian / English UI.
 
-## Install / Установка
+## Install
 
 1. Copy this folder to `ExileApi/Plugins/Source/i16xane.Radar`.
 2. Start the HUD — it compiles the plugin on launch.
