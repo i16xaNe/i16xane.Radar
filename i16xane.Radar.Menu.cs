@@ -22,14 +22,12 @@ public partial class I16xaNeRadar
     public override void DrawSettings()
     {
         Loc.En = Settings.Language == 1;
-        var language = Settings.Language;
-        ImGui.SetNextItemWidth(140);
-        if (ImGui.Combo("Language / Язык", ref language, ["Русский", "English"], 2)) Settings.Language = language;
-        Tip(Settings.Language == 1
-            ? "Each language has its own point list; switching swaps them"
-            : "У каждого языка свой список точек; при смене языка они переключаются");
+        LanguageButton("ru", "RU", 0, DrawRussianFlag);
+        ImGui.SameLine(0, 6);
+        LanguageButton("en", "EN", 1, DrawBritishFlag);
         Loc.En = Settings.Language == 1;
         SyncPointsLanguage();
+        ImGui.Spacing();
 
         if (!ImGui.BeginTabBar("##I16xaNeRadarTabs")) return;
         Tab(T("Карта", "Map") + "###map", DrawMapTab);
@@ -50,6 +48,76 @@ public partial class I16xaNeRadar
     }
 
     #region Widgets
+
+    private static uint Rgba(int r, int g, int b, int a = 255) =>
+        ImGui.ColorConvertFloat4ToU32(new System.Numerics.Vector4(r / 255f, g / 255f, b / 255f, a / 255f));
+
+    /// <summary>
+    /// A flag + code button in the PoE gold style; the selected language is filled amber.
+    /// Flags are drawn with shapes because the HUD font has no flag emoji.
+    /// </summary>
+    private void LanguageButton(string id, string label, int language, Action<ImDrawListPtr, Vector2, Vector2> drawFlag)
+    {
+        var selected = Settings.Language == language;
+        var flagSize = new Vector2(22, 14);
+        var textSize = ImGui.CalcTextSize(label);
+        var pad = new Vector2(5, 3);
+        var size = new Vector2(pad.X + flagSize.X + 5 + textSize.X + pad.X, MathF.Max(flagSize.Y, textSize.Y) + pad.Y * 2);
+        var pos = ImGui.GetCursorScreenPos();
+        var clicked = ImGui.InvisibleButton($"##lang{id}", size);
+        var hovered = ImGui.IsItemHovered();
+
+        var dl = ImGui.GetWindowDrawList();
+        var background = selected ? Rgba(190, 105, 35) : hovered ? Rgba(150, 120, 70) : Rgba(110, 88, 52);
+        dl.AddRectFilled(pos, pos + size, background, 3);
+        dl.AddRect(pos, pos + size, selected ? Rgba(240, 190, 110) : Rgba(200, 170, 110, 160), 3);
+
+        var flagPos = new Vector2(pos.X + pad.X, pos.Y + (size.Y - flagSize.Y) / 2);
+        drawFlag(dl, flagPos, flagSize);
+        dl.AddRect(flagPos, flagPos + flagSize, Rgba(0, 0, 0, 140));
+        dl.AddText(new Vector2(flagPos.X + flagSize.X + 5, pos.Y + (size.Y - textSize.Y) / 2),
+            selected ? Rgba(255, 255, 255) : Rgba(30, 22, 12), label);
+
+        if (hovered)
+            ImGui.SetTooltip(language == 1
+                ? "English. Each language has its own point list; switching swaps them"
+                : "Русский. У каждого языка свой список точек; при смене языка они переключаются");
+        if (clicked && !selected) Settings.Language = language;
+    }
+
+    private static void DrawRussianFlag(ImDrawListPtr dl, Vector2 p, Vector2 s)
+    {
+        var third = s.Y / 3;
+        dl.AddRectFilled(p, new Vector2(p.X + s.X, p.Y + third), Rgba(255, 255, 255));
+        dl.AddRectFilled(new Vector2(p.X, p.Y + third), new Vector2(p.X + s.X, p.Y + third * 2), Rgba(0, 57, 166));
+        dl.AddRectFilled(new Vector2(p.X, p.Y + third * 2), p + s, Rgba(213, 43, 30));
+    }
+
+    private static void DrawBritishFlag(ImDrawListPtr dl, Vector2 p, Vector2 s)
+    {
+        var white = Rgba(255, 255, 255);
+        var red = Rgba(200, 16, 46);
+        var centre = p + s / 2;
+        dl.PushClipRect(p, p + s, true);
+        dl.AddRectFilled(p, p + s, Rgba(1, 33, 105));
+
+        // diagonals: wide white saltire with a thin red one on top
+        var topRight = new Vector2(p.X + s.X, p.Y);
+        var bottomLeft = new Vector2(p.X, p.Y + s.Y);
+        dl.AddLine(p, p + s, white, s.Y * 0.3f);
+        dl.AddLine(topRight, bottomLeft, white, s.Y * 0.3f);
+        dl.AddLine(p, p + s, red, s.Y * 0.12f);
+        dl.AddLine(topRight, bottomLeft, red, s.Y * 0.12f);
+
+        // upright cross: white border, red centre
+        var w = s.Y * 0.2f;
+        dl.AddRectFilled(new Vector2(p.X, centre.Y - w), new Vector2(p.X + s.X, centre.Y + w), white);
+        dl.AddRectFilled(new Vector2(centre.X - w, p.Y), new Vector2(centre.X + w, p.Y + s.Y), white);
+        var r = s.Y * 0.11f;
+        dl.AddRectFilled(new Vector2(p.X, centre.Y - r), new Vector2(p.X + s.X, centre.Y + r), red);
+        dl.AddRectFilled(new Vector2(centre.X - r, p.Y), new Vector2(centre.X + r, p.Y + s.Y), red);
+        dl.PopClipRect();
+    }
 
     private static void Section(string title)
     {
