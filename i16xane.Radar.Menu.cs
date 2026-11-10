@@ -122,7 +122,7 @@ public partial class I16xaNeRadar
         ImGui.BeginDisabled(!o.Enable);
         if (Combo(T("Тип контура", "Outline style"), () => o.Type, v => o.Type = v, Styles.OutlineNames)) QueueOutlineTexture();
         ColorPick(T("Цвет линии", "Line colour"), o.EdgeColor);
-        ColorPick(T("Цвет свечения", "Glow colour"), o.GlowColor, T("Ореол вокруг стен (в стилях «Свечение» и «Силуэт»)", "Halo around walls (Glow and Silhouette styles)"));
+        ColorPick(T("Цвет свечения", "Glow colour"), o.GlowColor, T("Ореол вокруг стен (в стилях 'Свечение' и 'Силуэт')", "Halo around walls (Glow and Silhouette styles)"));
         ColorPick(T("Цвет заливки", "Fill colour"), o.FillColor, T("Оттенок проходимой зоны; прозрачность задаётся альфой цвета", "Tint of walkable area; opacity is the colour alpha"));
         if (Slider(T("Радиус свечения", "Glow radius"), o.GlowRadius)) QueueOutlineTexture();
         Slider(T("Яркость свечения", "Glow intensity"), o.GlowIntensity);
@@ -174,17 +174,17 @@ public partial class I16xaNeRadar
         Section(T("Движение путей", "Path motion"));
         Slider(T("Скорость анимации", "Animation speed"), a.FlowSpeed, T("Клеток сетки в секунду", "Grid cells per second"), "%.1f");
         Slider(T("Плавность", "Smooth follow"), a.PathInertia,
-            T("Насколько мягко линия догоняет пересчитанный путь. Больше — плавнее, но с небольшой задержкой",
+            T("Насколько мягко линия догоняет пересчитанный путь. Больше - плавнее, но с небольшой задержкой",
                 "How softly the line follows a recomputed path. Higher is smoother but lags slightly"));
     }
 
     private static void PathCommon(string id, RangeNode<float> spacing, RangeNode<int> smoothing, RangeNode<int> rounding, RangeNode<float> nearFade)
     {
         Slider(T("Шаг анимации", "Animation spacing") + "##" + id, spacing, T("Расстояние между элементами анимации, в клетках", "Distance between animation elements, in cells"), "%.0f");
-        Slider(T("Сглаживание", "Smoothing") + "##" + id, smoothing, T("Больше — плавнее линия и меньше дёргается при движении", "Higher means a smoother line that wobbles less"));
+        Slider(T("Сглаживание", "Smoothing") + "##" + id, smoothing, T("Больше - плавнее линия и меньше дёргается при движении", "Higher means a smoother line that wobbles less"));
         Slider(T("Скругление углов", "Corner rounding") + "##" + id, rounding, T("Сколько раз скруглять изломы линии", "How many times corners are rounded"));
         Slider(T("Затухание у персонажа", "Fade near player") + "##" + id, nearFade,
-            T("На скольких клетках от персонажа линия плавно проявляется (0 — выкл.)", "Over how many cells from the player the line fades in (0 = off)"), "%.0f");
+            T("На скольких клетках от персонажа линия плавно проявляется (0 - выкл.)", "Over how many cells from the player the line fades in (0 = off)"), "%.0f");
     }
 
     private void DrawLabelsTab()
@@ -249,14 +249,14 @@ public partial class I16xaNeRadar
 
         Section(T("Как это работает", "How it works"));
         ImGui.TextWrapped(T(
-            $"• Откройте большую карту, наведите курсор на место и нажмите {hotkey}. Без карты точка ставится у персонажа.\n" +
-            "• В окне выберите привязку. Объект, тайл или комната (★ — единственные в зоне) находятся в любой раскладке зоны; координаты — только в этой.\n" +
-            "• Нужного нет рядом — впишите часть имени в поиск: он ищет по всей зоне. Маска с * привязывает ко всем совпадениям.\n" +
-            $"• {hotkey} над маркером открывает точку: переименовать, перекрасить, перепривязать, выключить или удалить.",
-            $"• Open the large map, hover a spot and press {hotkey}. With the map closed the point goes to the player.\n" +
-            "• Pick a binding in the window. An object, tile or room (★ = the only one in the zone) is found in any layout; coordinates only in this one.\n" +
-            "• Nothing suitable nearby? Type part of a name into the search: it looks through the whole zone. A mask with * binds to every match.\n" +
-            $"• {hotkey} over a marker opens the point: rename, recolour, rebind, disable or delete."));
+            $"- Откройте большую карту, наведите курсор на место и нажмите {hotkey}. Без карты точка ставится у персонажа.\n" +
+            "- В окне выберите привязку. Объект, тайл или комната ([1] - единственные в зоне) находятся в любой раскладке зоны; координаты - только в этой.\n" +
+            "- Нужного нет рядом - впишите часть имени в поиск: он ищет по всей зоне. Маска с * привязывает ко всем совпадениям.\n" +
+            $"- {hotkey} над маркером открывает точку: переименовать, перекрасить, перепривязать, выключить или удалить.",
+            $"- Open the large map, hover a spot and press {hotkey}. With the map closed the point goes to the player.\n" +
+            "- Pick a binding in the window. An object, tile or room ([1] = the only one in the zone) is found in any layout; coordinates only in this one.\n" +
+            "- Nothing suitable nearby? Type part of a name into the search: it looks through the whole zone. A mask with * binds to every match.\n" +
+            $"- {hotkey} over a marker opens the point: rename, recolour, rebind, disable or delete."));
 
         Section(T("Настройки", "Settings"));
         Check(T("Клавиша добавления и правки точек", "Hotkey to add and edit points"), c.Enable, T("Выключено: точки показываются, но клавиша не работает", "Off: points are shown but the hotkey does nothing"));
@@ -266,11 +266,11 @@ public partial class I16xaNeRadar
         if (c.Hotkey.DrawPickerButton("##i16xaNeRadarHotkey")) Input.RegisterKey(c.Hotkey.Value);
         ImGui.EndDisabled();
         ColorPick(T("Цвет новых точек", "New point colour"), c.DefaultColor);
-        Check(T("Точки по координатам — только на этот заход", "Coordinate points: this instance only"), c.InstanceOnlyByDefault,
+        Check(T("Точки по координатам - только на этот заход", "Coordinate points: this instance only"), c.InstanceOnlyByDefault,
             T("Что выбрано по умолчанию для точек без привязки.\nВключено: точка исчезнет в новой копии зоны. Выключено: останется в зоне (города, убежище).",
                 "Default for points without a binding.\nOn: gone in a new copy of the zone. Off: stays in the zone (towns, hideout)."));
         Check(T("Показывать окно при добавлении", "Show the window when adding"), c.OpenEditorOnAdd,
-            T("Выключено: точка сохраняется сразу, с привязкой к ближайшему уникальному объекту или тайлу (если такого нет — по координатам)",
+            T("Выключено: точка сохраняется сразу, с привязкой к ближайшему уникальному объекту или тайлу (если такого нет - по координатам)",
                 "Off: the point is saved at once, bound to the nearest unique object or tile (or by coordinates if there is none)"));
         Slider(T("Радиус поиска привязок", "Binding search radius"), c.SearchRadius, T("На сколько клеток вокруг места искать объекты и тайлы", "How many cells around the spot to look for objects and tiles"));
 
@@ -301,7 +301,7 @@ public partial class I16xaNeRadar
     {
         Section(T("Стандартный набор точек", "Default point set"));
         ImGui.TextWrapped(T(
-            "У каждого языка свой список точек: при смене языка список переключается. Русский начинается с набора с русскими названиями, English — с исходного английского. " +
+            "У каждого языка свой список точек: при смене языка список переключается. Русский начинается с набора с русскими названиями, English - с исходного английского. " +
             "Кнопка ниже возвращает список этого языка к стандартному набору.",
             "Each language has its own point list, swapped when the language changes. Русский starts from the set with Russian names, English from the original English set. " +
             "The button below resets this language's list to its default set."));
@@ -330,7 +330,7 @@ public partial class I16xaNeRadar
     private void DrawZonePoints()
     {
         var points = CustomPointsInArea();
-        Section($"{T("Точки этой зоны", "Points in this zone")} ({points.Count}) — {CurrentAreaId}");
+        Section($"{T("Точки этой зоны", "Points in this zone")} ({points.Count}) - {CurrentAreaId}");
         if (ImGui.Button(T("+ Новая точка у персонажа", "+ New point at player"))) OpenNewPoint(GetPlayerGrid(), ImGui.GetMousePos());
         if (points.Count == 0) ImGui.TextDisabled(T("В этой зоне точек пока нет.", "No points in this zone yet."));
         foreach (var point in points.OrderBy(p => !p.Enabled).ThenBy(p => p.Name))
@@ -373,7 +373,7 @@ public partial class I16xaNeRadar
             SaveCustomPoints();
         }
 
-        Tip(T("Точки «только этот заход» из других копий зон", "\"This instance only\" points from other zone copies"));
+        Tip(T("Точки 'только этот заход' из других копий зон", "\"This instance only\" points from other zone copies"));
     }
 
     /// <summary>One point in a menu list: on/off, colour, name; expands into an inline editor.</summary>
@@ -390,7 +390,7 @@ public partial class I16xaNeRadar
         var open = ImGui.TreeNode($"{point.Name}###node");
         if (!point.Enabled) ImGui.PopStyleColor();
         ImGui.SameLine();
-        ImGui.TextDisabled(DescribeBinding(point) + (point.Instance != null ? T(" · этот заход", " · this instance") : ""));
+        ImGui.TextDisabled(DescribeBinding(point) + (point.Instance != null ? T(", этот заход", ", this instance") : ""));
 
         if (open)
         {
@@ -418,7 +418,7 @@ public partial class I16xaNeRadar
                 SaveCustomPoints();
             }
 
-            Tip(T("Id зоны, * — все зоны, Map* — все карты. Enter — применить", "Zone id, * = every zone, Map* = every map. Enter applies"));
+            Tip(T("Id зоны, * - все зоны, Map* - все карты. Enter - применить", "Zone id, * = every zone, Map* = every map. Enter applies"));
 
             if (point.IsBound)
             {
@@ -431,7 +431,7 @@ public partial class I16xaNeRadar
                     SaveCustomPoints();
                 }
 
-                Tip(T("Имя или путь, к которому привязана точка; * и ? — маска. Enter — применить", "Name or path the point is bound to; * and ? make a mask. Enter applies"));
+                Tip(T("Имя или путь, к которому привязана точка; * и ? - маска. Enter - применить", "Name or path the point is bound to; * and ? make a mask. Enter applies"));
                 var count = point.Count;
                 ImGui.SetNextItemWidth(ItemWidth);
                 if (ImGui.SliderInt(T("Сколько отмечать", "How many to mark"), ref count, 1, 20)) point.Count = count;
@@ -501,7 +501,7 @@ public partial class I16xaNeRadar
 
         Section(T("Производительность", "Performance"));
         if (Slider(T("Макс. размер текстуры", "Max texture size"), Settings.Outline.MaximumTextureDimension,
-                T("Меньше — экономнее видеопамять, но контур грубее", "Lower saves video memory but the outline gets coarser")))
+                T("Меньше - экономнее видеопамять, но контур грубее", "Lower saves video memory but the outline gets coarser")))
             QueueOutlineTexture();
     }
 

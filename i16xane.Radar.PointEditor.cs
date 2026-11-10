@@ -83,7 +83,7 @@ public partial class I16xaNeRadar
         _rooms.Select(x => (x.Key, x.Value.Select(r => new Vector2((r.MinX + r.MaxX) / 2f, (r.MinY + r.MaxY) / 2f)).ToArray()));
 
     /// <summary>
-    /// Things near the spot that exist in every layout of the zone, or — with a search text —
+    /// Things near the spot that exist in every layout of the zone, or - with a search text -
     /// anything in the zone whose name contains it (a text with * or ? is used as a mask).
     /// </summary>
     private List<Binding> FindBindings(Vector2 grid, string search, Binding current)
@@ -174,11 +174,11 @@ public partial class I16xaNeRadar
     private static string BindingLabel(Binding b)
     {
         if (b.Kind == BindKind.Coordinates)
-            return b.Current ? T("Текущее место (координаты)", "Current spot (coordinates)") : T("Без привязки — координаты этого места", "No binding — coordinates of this spot");
+            return b.Current ? T("Текущее место (координаты)", "Current spot (coordinates)") : T("Без привязки - координаты этого места", "No binding - coordinates of this spot");
         var label = $"{KindName(b.Kind)}: {ShortName(b.Key)}";
-        if (b.Current) label = $"{T("Текущая", "Current")} — {label}";
-        if (b.Found == 1) label += "  ★";
-        else if (b.Found > 1) label += $"  ×{b.Found}";
+        if (b.Current) label = $"{T("Текущая", "Current")} - {label}";
+        if (b.Found == 1) label += "  [1]";
+        else if (b.Found > 1) label += $"  x{b.Found}";
         return label;
     }
 
@@ -189,10 +189,10 @@ public partial class I16xaNeRadar
         BindKind.Room => T($"Найдено комнат: {b.Found}. Точка встанет в центр комнаты.", $"Rooms found: {b.Found}. The point goes to the room centre."),
         _ when b.Current => T($"Найдено в зоне: {b.Found}.", $"Found in zone: {b.Found}."),
         _ => T($"{b.Distance:0} кл. от места, в зоне: {b.Found}.", $"{b.Distance:0} cells from the spot, in zone: {b.Found}."),
-    } + (b.Found == 1 && b.Kind is BindKind.Entity or BindKind.Tile ? T("\n★ — единственный в зоне, самая надёжная привязка.", "\n★ — the only one in the zone, the most reliable anchor.") : "");
+    } + (b.Found == 1 && b.Kind is BindKind.Entity or BindKind.Tile ? T("\n[1] - единственный в зоне, самая надёжная привязка.", "\n[1] - the only one in the zone, the most reliable anchor.") : "");
 
     private static string DescribeBinding(CustomPoint p) => p.IsBound
-        ? $"{KindName(p.Bind)}: {ShortName(p.Key)}{(p.Count > 1 ? $" ×{p.Count}" : "")}"
+        ? $"{KindName(p.Bind)}: {ShortName(p.Key)}{(p.Count > 1 ? $" x{p.Count}" : "")}"
         : $"{KindName(BindKind.Coordinates)} {p.X:0}, {p.Y:0}";
 
     #endregion
@@ -451,7 +451,7 @@ public partial class I16xaNeRadar
             if (duplicate != null)
             {
                 ImGui.TextColored(new Vector4(1f, 0.65f, 0.4f, 1f),
-                    T($"Эта привязка уже есть у точки «{duplicate.Name}».", $"Point \"{duplicate.Name}\" already uses this binding."));
+                    T($"Эта привязка уже есть у точки '{duplicate.Name}'.", $"Point \"{duplicate.Name}\" already uses this binding."));
                 ImGui.SameLine();
                 if (ImGui.SmallButton(T("Открыть её", "Open it"))) OpenEditor(duplicate, ed.WindowPos - new Vector2(16, 16));
             }
@@ -479,7 +479,7 @@ public partial class I16xaNeRadar
                 if (!point.Enabled) ImGui.TextDisabled(T("Точка выключена.", "The point is disabled."));
             }
 
-            ImGui.TextDisabled(T($"{hotkey} над маркером — открыть точку, Enter — сохранить", $"{hotkey} over a marker opens it, Enter saves"));
+            ImGui.TextDisabled(T($"{hotkey} над маркером - открыть точку, Enter - сохранить", $"{hotkey} over a marker opens it, Enter saves"));
         }
 
         ImGui.End();
@@ -501,7 +501,7 @@ public partial class I16xaNeRadar
         {
             if (ImGui.SmallButton(T("Выбрать другое место", "Pick another spot"))) ed.Picking = true;
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip(T("Ищет объекты и тайлы вокруг нового места.\nБез открытой карты — место персонажа.", "Looks for objects and tiles around a new spot.\nWith the map closed: the player's spot."));
+                ImGui.SetTooltip(T("Ищет объекты и тайлы вокруг нового места.\nБез открытой карты - место персонажа.", "Looks for objects and tiles around a new spot.\nWith the map closed: the player's spot."));
             ImGui.SameLine();
             if (ImGui.SmallButton(T("У персонажа", "At player"))) MoveEditorSpot(ed, GetPlayerGrid());
         }
@@ -519,7 +519,7 @@ public partial class I16xaNeRadar
         }
 
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip(T("Пусто — то, что рядом с местом. Текст — всё в зоне, где он есть в имени.\nМаска, например *waypoint*, привязывает точку ко всем совпадениям.",
+            ImGui.SetTooltip(T("Пусто - то, что рядом с местом. Текст - всё в зоне, где он есть в имени.\nМаска, например *waypoint*, привязывает точку ко всем совпадениям.",
                 "Empty: things near the spot. Text: everything in the zone with it in the name.\nA mask such as *waypoint* binds to every match."));
 
         var rows = Math.Min(ed.Bindings.Count, 10);
@@ -548,7 +548,7 @@ public partial class I16xaNeRadar
             ImGui.SetNextItemWidth(160);
             ImGui.SliderInt(T("Сколько отмечать", "How many to mark"), ref ed.Count, 1, Math.Min(binding.Found, 20));
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip(T("Таких мест в зоне несколько: 1 — одна метка в их центре, больше — отдельные метки", "There are several such places: 1 = one mark at their centre, more = separate marks"));
+                ImGui.SetTooltip(T("Таких мест в зоне несколько: 1 - одна метка в их центре, больше - отдельные метки", "There are several such places: 1 = one mark at their centre, more = separate marks"));
         }
     }
 
@@ -568,14 +568,14 @@ public partial class I16xaNeRadar
             ImGui.SetTooltip(T("Нужна привязка: координаты в разных зонах не совпадают", "Needs a binding: coordinates differ between zones"));
 
         changed |= ImGui.RadioButton(T("Зоны по маске", "Zones by mask"), ref scope, (int)PointScope.Mask);
-        if (ImGui.IsItemHovered()) ImGui.SetTooltip(T("Например Map* — все карты, 1_1_* — первый акт", "E.g. Map* = every map, 1_1_* = act one"));
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip(T("Например Map* - все карты, 1_1_* - первый акт", "E.g. Map* = every map, 1_1_* = act one"));
         if (scope == (int)PointScope.Mask)
         {
             ImGui.SameLine();
             ImGui.SetNextItemWidth(160);
             if (ImGui.InputText("##mask", ref ed.Mask, 128)) ed.ScopeEdited = true;
             if (!string.IsNullOrWhiteSpace(ed.Mask) && !AppliesTo(new CustomPoint { Area = ed.Mask.Trim() }, CurrentAreaId, 0))
-                ImGui.TextColored(new Vector4(1f, 0.65f, 0.4f, 1f), T("Маска не подходит к текущей зоне — здесь точки не будет", "The mask does not match this zone — the point will not show here"));
+                ImGui.TextColored(new Vector4(1f, 0.65f, 0.4f, 1f), T("Маска не подходит к текущей зоне - здесь точки не будет", "The mask does not match this zone - the point will not show here"));
         }
 
         if (!changed) return;
