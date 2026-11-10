@@ -10,8 +10,8 @@
     <PathMap>$(MSBuildProjectDirectory)=$(MSBuildProjectName)</PathMap>
   </PropertyGroup>
   <ItemGroup>
-    <None Remove="targets.json" />
-    <Content Include="targets.json">
+    <None Remove="default_points*.json" />
+    <Content Include="default_points*.json">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
   </ItemGroup>

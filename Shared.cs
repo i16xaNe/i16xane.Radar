@@ -17,11 +17,11 @@ public class Room
     public int MaxY { get; set; }
 }
 
+/// <summary>Where a custom point was found in the current zone.</summary>
 public class TargetLocations
 {
-    public string DisplayName => string.IsNullOrWhiteSpace(Target.DisplayName) ? Target.Name : Target.DisplayName;
-    public Vector2[] Locations { get; set; }
-    public TargetDescription Target { get; set; }
+    public CustomPoint Point { get; init; }
+    public Vector2[] Locations { get; init; }
 }
 
 /// <summary>
@@ -30,7 +30,11 @@ public class TargetLocations
 public class RouteState
 {
     public volatile List<Vector2i> Path;
-    public string Name { get; set; }
+
+    /// <summary>Read live from the point, so a rename shows at once.</summary>
+    public Func<string> NameSource { get; init; }
+
+    public string Name => NameSource?.Invoke() ?? "";
     public Func<Color> Color { get; init; }
     public float CreatedAt { get; set; } = float.NaN;
 

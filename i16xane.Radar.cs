@@ -40,27 +40,22 @@ public partial class I16xaNeRadar : BaseSettingsPlugin<I16xaNeRadarSettings>
 
     public override void OnLoad()
     {
-        LoadTargets();
         LoadCustomPoints();
-        LoadOverrides();
         Input.RegisterKey(Settings.CustomPoints.Hotkey.Value);
     }
 
-    /// <summary>Reload targets.json and rescan the zone.</summary>
-    private void ReloadTargets()
+    /// <summary>Rescan the zone (after changing search settings).</summary>
+    private void RescanArea()
     {
-        Task.Run(() =>
-        {
-            LoadTargets();
-            AreaChange(GameController.Area.CurrentArea);
-        });
+        AreaChange(GameController.Area.CurrentArea);
+        // objects already loaded will not be reported again
+        foreach (var (_, point) in _entityPoints.ToList()) RegisterPoint(point, true);
     }
 
     public override void AreaChange(AreaInstance area)
     {
-        _editing = null;
-        _editingTargetKey = null;
-        _draft = null;
+        if (_customDirty) SaveCustomPoints();
+        _editor = null;
         StopPathFinding();
         _markerSeenAt.Clear();
         _hadRoute.Clear();
@@ -80,7 +75,6 @@ public partial class I16xaNeRadar : BaseSettingsPlugin<I16xaNeRadarSettings>
             _animateNextTexture = true;
             QueueOutlineTexture(immediate: true);
             ScanArea();
-            RegisterCustomPointsInArea();
             StartPathFinding();
         }
         catch (Exception ex)
@@ -213,7 +207,7 @@ public partial class I16xaNeRadar : BaseSettingsPlugin<I16xaNeRadarSettings>
                 DrawScanRing(projection);
                 DrawMapPaths(projection);
                 DrawMarkers(projection, largeMapVisible);
-                DrawDraftPreview(projection);
+                DrawEditorPreview(projection);
             }
 
             if (largeMapVisible) DrawOffscreenArrows();
@@ -222,7 +216,6 @@ public partial class I16xaNeRadar : BaseSettingsPlugin<I16xaNeRadarSettings>
         DrawWorldPaths(largeMapVisible);
         DrawLegend();
         HandleCustomPointHotkey(largeMapVisible);
-        DrawCustomPointEditor();
-        DrawNewPointWindow();
+        DrawPointEditor();
     }
 }

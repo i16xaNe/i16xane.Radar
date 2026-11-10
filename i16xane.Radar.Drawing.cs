@@ -520,13 +520,14 @@ public partial class I16xaNeRadar
         var items = new List<MarkerItem>();
         foreach (var target in _clusteredTargetLocations.Values)
         {
-            if (IsHidden(target.Target)) continue;
-            var key = TargetKey(target);
-            var label = NameOf(target);
+            var point = target.Point;
+            if (!point.Enabled) continue;
+            var key = point.Id;
+            var label = point.Name;
+            var color = point.Color;
             foreach (var location in target.Locations)
             {
                 var route = _routes.GetValueOrDefault(location);
-                var color = ColorFor(location, target.Target)();
                 var pos = p.ToScreen(location);
                 var phase = (location.X * 0.013f + location.Y * 0.007f) % 1f;
 

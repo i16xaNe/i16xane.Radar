@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using ExileCore;
 using ExileCore.Shared.Nodes;
@@ -31,8 +32,7 @@ public partial class I16xaNeRadar
         Tab(T("Пути", "Paths") + "###paths", DrawPathsTab);
         Tab(T("Подписи и легенда", "Labels & legend") + "###labels", DrawLabelsTab);
         Tab(T("Анимации", "Animations") + "###anim", DrawAnimationTab);
-        Tab(T("Цели", "Targets") + "###targets", DrawTargetsTab);
-        Tab(T("Свои точки", "Custom points") + "###points", DrawCustomPointsTab);
+        Tab(T("Точки", "Points") + "###points", DrawPointsTab);
         Tab(T("Прочее", "Other") + "###misc", DrawMiscTab);
         ImGui.EndTabBar();
     }
@@ -235,197 +235,251 @@ public partial class I16xaNeRadar
         Check(T("Анимация легенды", "Legend animation"), a.LegendAnimation, T("Плавные числа расстояния и подсветка ближайшей цели", "Rolling distances and a glow on the nearest target"));
     }
 
-    private void DrawTargetsTab()
-    {
-        var t = Settings.Targets;
-        Section(T("Поиск целей", "Target search"));
-        Check(T("Разные цвета целей", "Distinct target colours"), t.UsePalette, T("Свой цвет каждой цели вместо одного общего", "Each target gets its own colour"));
-        if (!t.UsePalette) ColorPick(T("Общий цвет целей", "Common target colour"), t.DefaultColor);
-        Check(T("Искать и по путям тайлов", "Match tile paths too"), t.IncludeTilePathsAsTargets, T("Нужна перезагрузка", "Needs reload"));
-        Check(T("Убирать снимаемые преграды", "Ignore removable blockades"), t.ClearTriggerableBlockades,
-            T("Строить пути сквозь двери и рычаги. Нужна перезагрузка", "Route through doors and levers. Needs reload"));
-        if (ImGui.Button(T("Перезагрузить targets.json и зону", "Reload targets.json and zone"))) ReloadTargets();
+    private string _pointFilter = "";
+    private string _confirmDeleteId;
 
-        Section(T("Цели этой зоны", "Targets in this zone"));
-        ImGui.TextWrapped(T($"Совет: на карте наведите курсор на маркер и нажмите {Settings.CustomPoints.Hotkey.Value} — откроется его редактор. Изменения действуют для цели во всех зонах.",
-            $"Tip: hover a marker on the map and press {Settings.CustomPoints.Hotkey.Value} to edit it. Changes apply to that target in every zone."));
-
-        var targets = _clusteredTargetLocations
-            .Where(x => !IsCustom(x.Key) && !x.Value.Target.UserAdded)
-            .OrderBy(x => x.Value.DisplayName)
-            .ToList();
-        if (targets.Count == 0) ImGui.TextDisabled(T("В этой зоне стандартных целей нет.", "No standard targets in this zone."));
-
-        foreach (var (key, target) in targets)
-        {
-            ImGui.PushID(key);
-            var hidden = IsHidden(target.Target);
-            var title = hidden ? $"{NameOf(target)} ({T("скрыта", "hidden")})" : NameOf(target);
-            ImGui.ColorButton("##dot", ToVec4(CurrentColor(target)), ImGuiColorEditFlags.NoTooltip, new Vector2(12, 12));
-            ImGui.SameLine();
-            if (ImGui.TreeNode($"{title}###node"))
-            {
-                var visible = !hidden;
-                if (ImGui.Checkbox(T("Показывать", "Show"), ref visible)) SetTargetHidden(target, !visible);
-
-                var name = NameOf(target);
-                ImGui.SetNextItemWidth(ItemWidth);
-                if (ImGui.InputText(T("Название", "Name"), ref name, 64)) RenameTarget(target, name);
-                ImGui.TextDisabled($"{T("Исходное имя", "Original name")}: {target.DisplayName}");
-
-                ImGui.TextUnformatted(T("Цвет", "Colour"));
-                DrawTargetColorChoice(key, target);
-
-                if (GetOverride(key) is { IsEmpty: false } && ImGui.Button(T("Сбросить изменения", "Reset changes"))) ResetTarget(target);
-                ImGui.TreePop();
-            }
-
-            ImGui.PopID();
-        }
-
-        System.Collections.Generic.List<TargetOverride> hiddenList;
-        lock (_overrideLock) hiddenList = _overrides.Values.Where(x => x.Hidden).OrderBy(x => x.OriginalName).ToList();
-        if (hiddenList.Count == 0) return;
-
-        Section($"{T("Скрытые цели во всех зонах", "Hidden targets in all zones")} ({hiddenList.Count})");
-        foreach (var o in hiddenList)
-        {
-            ImGui.PushID("hidden" + o.Key);
-            if (ImGui.SmallButton(T("Вернуть", "Restore"))) UnhideByKey(o.Key);
-            ImGui.SameLine();
-            ImGui.TextUnformatted(string.IsNullOrWhiteSpace(o.Name) ? o.OriginalName : $"{o.Name} ({o.OriginalName})");
-            ImGui.PopID();
-        }
-    }
-
-    private void DrawCustomPointsTab()
+    private void DrawPointsTab()
     {
         var c = Settings.CustomPoints;
         var hotkey = c.Hotkey.Value.ToString();
 
         Section(T("Как это работает", "How it works"));
         ImGui.TextWrapped(T(
-            $"1. Откройте большую карту, наведите курсор на нужное место и нажмите {hotkey}.\n" +
-            "2. В окне выберите, к чему привязать точку: объект, тайл или комната. Такая точка записывается в targets.json и находится в любой раскладке зоны. «Без привязки» — точка только на этот заход.\n" +
-            $"3. Чтобы изменить или удалить точку, наведите на неё курсор и снова нажмите {hotkey}.\n" +
-            "Без открытой карты точка ставится там, где стоит персонаж.",
-            $"1. Open the large map, hover the spot and press {hotkey}.\n" +
-            "2. In the window pick what to bind the point to: an object, a tile or a room. Such a point is written to targets.json and is found in any layout of the zone. \"No binding\" keeps it for this instance only.\n" +
-            $"3. To edit or delete a point, hover it and press {hotkey} again.\n" +
-            "With the map closed the point is placed where the player stands."));
+            $"• Откройте большую карту, наведите курсор на место и нажмите {hotkey}. Без карты точка ставится у персонажа.\n" +
+            "• В окне выберите привязку. Объект, тайл или комната (★ — единственные в зоне) находятся в любой раскладке зоны; координаты — только в этой.\n" +
+            "• Нужного нет рядом — впишите часть имени в поиск: он ищет по всей зоне. Маска с * привязывает ко всем совпадениям.\n" +
+            $"• {hotkey} над маркером открывает точку: переименовать, перекрасить, перепривязать, выключить или удалить.",
+            $"• Open the large map, hover a spot and press {hotkey}. With the map closed the point goes to the player.\n" +
+            "• Pick a binding in the window. An object, tile or room (★ = the only one in the zone) is found in any layout; coordinates only in this one.\n" +
+            "• Nothing suitable nearby? Type part of a name into the search: it looks through the whole zone. A mask with * binds to every match.\n" +
+            $"• {hotkey} over a marker opens the point: rename, recolour, rebind, disable or delete."));
 
         Section(T("Настройки", "Settings"));
-        Check(T("Включить свои точки", "Enable custom points"), c.Enable);
+        Check(T("Клавиша добавления и правки точек", "Hotkey to add and edit points"), c.Enable, T("Выключено: точки показываются, но клавиша не работает", "Off: points are shown but the hotkey does nothing"));
         ImGui.BeginDisabled(!c.Enable);
         ImGui.TextUnformatted(T("Клавиша:", "Hotkey:"));
         ImGui.SameLine();
         if (c.Hotkey.DrawPickerButton("##i16xaNeRadarHotkey")) Input.RegisterKey(c.Hotkey.Value);
-        ColorPick(T("Цвет новых точек", "New point colour"), c.DefaultColor);
-        Check(T("Новые точки — только на этот заход", "New points: this instance only"), c.InstanceOnlyByDefault,
-            T("Для точек без привязки. Включено: точка исчезнет в новой копии зоны.\nВыключено: точка будет в зоне всегда (города, убежище).",
-                "For unbound points. On: the point is gone in a new copy of the zone.\nOff: it stays in the zone (towns, hideout)."));
-        Check(T("Показывать окно выбора привязки", "Show binding window"), c.OpenEditorOnAdd,
-            T("Выключено: точка сохраняется сразу, с привязкой к ближайшему уникальному объекту или тайлу (если такого нет — без привязки)",
-                "Off: the point is saved at once, bound to the nearest unique object or tile (or unbound if there is none)"));
         ImGui.EndDisabled();
+        ColorPick(T("Цвет новых точек", "New point colour"), c.DefaultColor);
+        Check(T("Точки по координатам — только на этот заход", "Coordinate points: this instance only"), c.InstanceOnlyByDefault,
+            T("Что выбрано по умолчанию для точек без привязки.\nВключено: точка исчезнет в новой копии зоны. Выключено: останется в зоне (города, убежище).",
+                "Default for points without a binding.\nOn: gone in a new copy of the zone. Off: stays in the zone (towns, hideout)."));
+        Check(T("Показывать окно при добавлении", "Show the window when adding"), c.OpenEditorOnAdd,
+            T("Выключено: точка сохраняется сразу, с привязкой к ближайшему уникальному объекту или тайлу (если такого нет — по координатам)",
+                "Off: the point is saved at once, bound to the nearest unique object or tile (or by coordinates if there is none)"));
+        Slider(T("Радиус поиска привязок", "Binding search radius"), c.SearchRadius, T("На сколько клеток вокруг места искать объекты и тайлы", "How many cells around the spot to look for objects and tiles"));
 
-        DrawUserTargetsList();
+        var t = Settings.Targets;
+        Check(T("Искать и по путям тайлов", "Match tile paths too"), t.IncludeTilePathsAsTargets, T("Привязка к .tdt-путям тайлов, не только к их именам", "Bind to tile .tdt paths, not only to tile names"));
+        Check(T("Убирать снимаемые преграды", "Ignore removable blockades"), t.ClearTriggerableBlockades, T("Строить пути сквозь двери и рычаги", "Route through doors and levers"));
+        if (GameController.Game.IsInGameState && ImGui.Button(T("Пересканировать зону", "Rescan zone"))) RescanArea();
 
-        Section(T("Точки без привязки (этот заход)", "Unbound points (this instance)"));
+        DrawDefaultSetReset();
+
         if (!GameController.Game.IsInGameState || _areaDimensions == null)
         {
+            Section(T("Точки этой зоны", "Points in this zone"));
             ImGui.TextDisabled(T("Зайдите в игру, чтобы управлять точками зоны.", "Enter the game to manage zone points."));
-            return;
         }
-
-        if (ImGui.Button(T("+ Добавить точку у персонажа", "+ Add point at player"))) AddCustomPoint(GetPlayerGrid());
-
-        var points = CustomPointsInArea();
-        if (points.Count == 0) ImGui.TextDisabled(T("В этой зоне своих точек пока нет.", "No points in this zone yet."));
-        foreach (var point in points)
+        else
         {
-            ImGui.PushID(point.Id);
-            ImGui.ColorButton("##dot", ToVec4(point.Color), ImGuiColorEditFlags.NoTooltip, new Vector2(12, 12));
-            ImGui.SameLine();
-            if (ImGui.TreeNode($"{point.Name}###node"))
-            {
-                var name = point.Name;
-                ImGui.SetNextItemWidth(ItemWidth);
-                if (ImGui.InputText(T("Название", "Name"), ref name, 64)) RenameCustomPoint(point, name);
-                ImGui.TextUnformatted(T("Цвет", "Colour"));
-                DrawColorChoice(point.Id, point);
-                DrawInstanceToggle(point.Id, point);
-                if (ImGui.Button(T("Удалить точку", "Delete point"))) DeleteCustomPoint(point);
-                ImGui.TreePop();
-            }
-
-            ImGui.PopID();
+            DrawZonePoints();
         }
 
-        int others;
-        lock (_customLock) others = _customPoints.Count - points.Count;
-        if (others <= 0) return;
-        ImGui.Spacing();
-        ImGui.TextDisabled($"{T("В других зонах сохранено точек", "Points saved in other zones")}: {others}");
-        if (ImGui.SmallButton(T("Удалить точки всех других зон", "Delete points of all other zones")))
-        {
-            lock (_customLock) _customPoints = points;
-            SaveCustomPoints();
-        }
+        DrawAllPoints();
     }
 
-    /// <summary>Entries added from the game to targets.json, this zone first.</summary>
-    private void DrawUserTargetsList()
+    private bool _confirmReset;
+
+    /// <summary>The shipped set follows the language: Russian names or the original English ones.</summary>
+    private void DrawDefaultSetReset()
     {
-        var area = CurrentAreaId;
-        var entries = UserTargets()
-            .OrderBy(x => AppliesToCurrentArea(x) ? 0 : 1)
-            .ThenBy(x => x.DisplayName)
-            .ToList();
-        Section($"{T("Мои точки в targets.json", "My points in targets.json")} ({entries.Count})");
-        if (entries.Count == 0)
+        Section(T("Стандартный набор точек", "Default point set"));
+        ImGui.TextWrapped(T(
+            "При первом запуске точки берутся из набора для языка плагина: русский — с русскими названиями, English — исходный английский. " +
+            "Сменили язык и хотите другой набор — загрузите его здесь.",
+            "On the first start points come from the set for the plugin language: Russian names for Русский, the original English set for English. " +
+            "Changed the language and want the other set? Load it here."));
+
+        if (!_confirmReset)
         {
-            ImGui.TextDisabled(T("Пока пусто. Поставьте точку клавишей и выберите привязку.", "Empty for now. Place a point with the hotkey and pick a binding."));
+            if (ImGui.Button(T("Заменить все точки русским набором", "Replace all points with the English set"))) _confirmReset = true;
             return;
         }
 
-        foreach (var target in entries)
+        ImGui.TextColored(new System.Numerics.Vector4(1f, 0.65f, 0.4f, 1f),
+            T("Все ваши точки будут заменены. Старый список сохранится в custom_points.json.before-reset.",
+                "All your points will be replaced. The old list is kept in custom_points.json.before-reset."));
+        ImGui.PushStyleColor(ImGuiCol.Button, new System.Numerics.Vector4(0.55f, 0.15f, 0.12f, 1f));
+        if (ImGui.Button(T("Да, заменить", "Yes, replace")))
         {
-            ImGui.PushID($"user{target.AreaKey}{target.EqualityId}");
-            var color = ParseAbgr(target.Color) ?? Settings.Targets.DefaultColor.Value;
-            ImGui.ColorButton("##dot", ToVec4(color), ImGuiColorEditFlags.NoTooltip, new Vector2(12, 12));
-            ImGui.SameLine();
-            var here = AppliesToCurrentArea(target) ? "" : $"   [{target.AreaKey}]";
-            if (ImGui.TreeNode($"{target.DisplayName}{here}###node"))
+            _confirmReset = false;
+            ResetToDefaultPoints();
+        }
+
+        ImGui.PopStyleColor();
+        ImGui.SameLine();
+        if (ImGui.Button(T("Отмена", "Cancel"))) _confirmReset = false;
+    }
+
+    private void DrawZonePoints()
+    {
+        var points = CustomPointsInArea();
+        Section($"{T("Точки этой зоны", "Points in this zone")} ({points.Count}) — {CurrentAreaId}");
+        if (ImGui.Button(T("+ Новая точка у персонажа", "+ New point at player"))) OpenNewPoint(GetPlayerGrid(), ImGui.GetMousePos());
+        if (points.Count == 0) ImGui.TextDisabled(T("В этой зоне точек пока нет.", "No points in this zone yet."));
+        foreach (var point in points.OrderBy(p => !p.Enabled).ThenBy(p => p.Name))
+            PointRow(point, "zone", true);
+    }
+
+    private void DrawAllPoints()
+    {
+        List<CustomPoint> all;
+        lock (_customLock) all = _customPoints.ToList();
+        Section($"{T("Все точки", "All points")} ({all.Count})");
+
+        ImGui.SetNextItemWidth(ItemWidth);
+        ImGui.InputTextWithHint("##pointFilter", T("Фильтр: название, зона или привязка", "Filter: name, zone or binding"), ref _pointFilter, 64);
+        var filter = _pointFilter.Trim();
+        bool Match(CustomPoint p) => filter.Length == 0 ||
+                                     p.Name.Contains(filter, StringComparison.OrdinalIgnoreCase) ||
+                                     p.Area.Contains(filter, StringComparison.OrdinalIgnoreCase) ||
+                                     (p.Key?.Contains(filter, StringComparison.OrdinalIgnoreCase) ?? false);
+
+        var groups = all.Where(Match).GroupBy(p => p.Area).OrderBy(g => g.Key == "*" ? 0 : IsMask(g.Key) ? 1 : 2).ThenBy(g => g.Key).ToList();
+        if (groups.Count == 0) ImGui.TextDisabled(filter.Length > 0 ? T("Ничего не найдено.", "Nothing found.") : T("Точек пока нет.", "No points yet."));
+        foreach (var group in groups)
+        {
+            var area = group.Key.Length == 0 ? "?" : group.Key;
+            var title = area == "*" ? T("Все зоны (*)", "All zones (*)") : area;
+            if (filter.Length > 0) ImGui.SetNextItemOpen(true, ImGuiCond.Always);
+            if (!ImGui.TreeNode($"{title}  ({group.Count()})###area{area}")) continue;
+            foreach (var point in group.OrderBy(p => p.Name)) PointRow(point, "all", false);
+            ImGui.TreePop();
+        }
+
+        var hash = GameController.Game.IsInGameState ? CurrentAreaHash : 0;
+        var stale = all.Count(p => p.Instance != null && p.Instance != hash);
+        if (stale == 0) return;
+        ImGui.Spacing();
+        if (ImGui.SmallButton(T($"Удалить точки прошлых заходов ({stale})", $"Delete points of past instances ({stale})")))
+        {
+            lock (_customLock) _customPoints.RemoveAll(p => p.Instance != null && p.Instance != hash);
+            SaveCustomPoints();
+        }
+
+        Tip(T("Точки «только этот заход» из других копий зон", "\"This instance only\" points from other zone copies"));
+    }
+
+    /// <summary>One point in a menu list: on/off, colour, name; expands into an inline editor.</summary>
+    private void PointRow(CustomPoint point, string list, bool inZone)
+    {
+        ImGui.PushID(list + point.Id);
+        var enabled = point.Enabled;
+        if (ImGui.Checkbox("##on", ref enabled)) SetPointEnabled(point, enabled);
+        Tip(T("Показывать точку", "Show the point"));
+        ImGui.SameLine();
+        ImGui.ColorButton("##dot", ToVec4(point.Color), ImGuiColorEditFlags.NoTooltip, new Vector2(12, 12));
+        ImGui.SameLine();
+        if (!point.Enabled) ImGui.PushStyleColor(ImGuiCol.Text, ImGui.GetStyle().Colors[(int)ImGuiCol.TextDisabled]);
+        var open = ImGui.TreeNode($"{point.Name}###node");
+        if (!point.Enabled) ImGui.PopStyleColor();
+        ImGui.SameLine();
+        ImGui.TextDisabled(DescribeBinding(point) + (point.Instance != null ? T(" · этот заход", " · this instance") : ""));
+
+        if (open)
+        {
+            var name = point.Name;
+            ImGui.SetNextItemWidth(ItemWidth);
+            if (ImGui.InputText(T("Название", "Name"), ref name, 64))
             {
-                var name = target.DisplayName ?? "";
-                ImGui.SetNextItemWidth(ItemWidth);
-                if (ImGui.InputText(T("Название", "Name"), ref name, 64))
-                {
-                    if (_clusteredTargetLocations.TryGetValue(target.EqualityId, out var live) && ReferenceEquals(live.Target, target))
-                        RenameTarget(live, name);
-                    else
-                    {
-                        target.DisplayName = name;
-                        MarkTargetsDirty();
-                    }
-                }
-
-                ImGui.TextUnformatted(T("Цвет", "Colour"));
-                if (ColorRow("user" + target.EqualityId, ref color))
-                {
-                    target.Color = ToAbgrHex(color);
-                    MarkTargetsDirty();
-                }
-
-                ImGui.TextDisabled($"{T("Привязка", "Binding")}: {DescribeBinding(target)}; {T("отмечать", "count")}: {target.ExpectedCount}");
-                ImGui.TextDisabled($"{T("Зона", "Zone")}: {(target.AreaKey == "*" ? T("все зоны", "all zones") : target.AreaKey)}{(target.AreaKey == area ? T(" (текущая)", " (current)") : "")}");
-                if (ImGui.Button(T("Удалить из targets.json", "Delete from targets.json"))) RemoveUserTarget(target);
-                ImGui.TreePop();
+                point.Name = name;
+                SaveCustomPointsSoon();
             }
 
-            ImGui.PopID();
+            var color = point.Color;
+            if (ColorRow(list + point.Id, ref color))
+            {
+                point.Color = color;
+                SaveCustomPointsSoon();
+            }
+
+            var area = point.Area;
+            ImGui.SetNextItemWidth(ItemWidth);
+            if (ImGui.InputText(T("Зона или маска", "Zone or mask"), ref area, 128, ImGuiInputTextFlags.EnterReturnsTrue) && !string.IsNullOrWhiteSpace(area))
+            {
+                point.Area = area.Trim();
+                RefreshPoint(point);
+                SaveCustomPoints();
+            }
+
+            Tip(T("Id зоны, * — все зоны, Map* — все карты. Enter — применить", "Zone id, * = every zone, Map* = every map. Enter applies"));
+
+            if (point.IsBound)
+            {
+                var key = point.Key;
+                ImGui.SetNextItemWidth(ItemWidth);
+                if (ImGui.InputText($"{KindName(point.Bind)}##key", ref key, 256, ImGuiInputTextFlags.EnterReturnsTrue) && !string.IsNullOrWhiteSpace(key))
+                {
+                    point.Key = key.Trim();
+                    RefreshPoint(point);
+                    SaveCustomPoints();
+                }
+
+                Tip(T("Имя или путь, к которому привязана точка; * и ? — маска. Enter — применить", "Name or path the point is bound to; * and ? make a mask. Enter applies"));
+                var count = point.Count;
+                ImGui.SetNextItemWidth(ItemWidth);
+                if (ImGui.SliderInt(T("Сколько отмечать", "How many to mark"), ref count, 1, 20)) point.Count = count;
+                if (ImGui.IsItemDeactivatedAfterEdit())
+                {
+                    // re-cluster once the slider is released, not on every step
+                    RefreshPoint(point);
+                    SaveCustomPoints();
+                }
+            }
+
+            if (point.Instance != null)
+            {
+                ImGui.TextDisabled(T("Только для одного захода.", "One instance only."));
+                ImGui.SameLine();
+                if (ImGui.SmallButton(T("Показывать в каждом заходе", "Show in every instance")))
+                {
+                    point.Instance = null;
+                    RefreshPoint(point);
+                    SaveCustomPoints();
+                }
+            }
+
+            if (inZone)
+            {
+                if (ImGui.Button(T("Открыть в окне точки", "Open in the point window"))) OpenEditor(point);
+                Tip(T("Там можно перепривязать точку к другому объекту, тайлу или месту", "Rebind the point to another object, tile or spot there"));
+                ImGui.SameLine();
+            }
+
+            if (_confirmDeleteId == point.Id)
+            {
+                ImGui.PushStyleColor(ImGuiCol.Button, new System.Numerics.Vector4(0.55f, 0.15f, 0.12f, 1f));
+                if (ImGui.Button(T("Точно удалить", "Really delete")))
+                {
+                    _confirmDeleteId = null;
+                    DeletePoint(point);
+                }
+
+                ImGui.PopStyleColor();
+                ImGui.SameLine();
+                if (ImGui.Button(T("Нет", "No"))) _confirmDeleteId = null;
+            }
+            else if (ImGui.Button(T("Удалить", "Delete")))
+            {
+                _confirmDeleteId = point.Id;
+            }
+
+            ImGui.TreePop();
         }
+
+        ImGui.PopID();
     }
 
     private void DrawMiscTab()

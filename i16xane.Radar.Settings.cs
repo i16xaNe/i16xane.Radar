@@ -108,17 +108,20 @@ public class TargetSettings
 {
     public ToggleNode ClearTriggerableBlockades { get; set; } = new ToggleNode(true);
     public ToggleNode IncludeTilePathsAsTargets { get; set; } = new ToggleNode(true);
-    public ToggleNode UsePalette { get; set; } = new ToggleNode(true);
-    public ColorNode DefaultColor { get; set; } = new ColorNode(PoeColors.Gold);
 }
 
 public class CustomPointSettings
 {
+    /// <summary>Hotkey adding and editing points; existing points are shown either way.</summary>
     public ToggleNode Enable { get; set; } = new ToggleNode(true);
+
     public HotkeyNodeV2 Hotkey { get; set; } = new HotkeyNodeV2(System.Windows.Forms.Keys.F7);
     public ColorNode DefaultColor { get; set; } = new ColorNode(new Color(220, 150, 60, 255));
     public ToggleNode InstanceOnlyByDefault { get; set; } = new ToggleNode(true);
     public ToggleNode OpenEditorOnAdd { get; set; } = new ToggleNode(true);
+
+    /// <summary>How far from the spot (grid cells) objects and tiles are offered as bindings.</summary>
+    public RangeNode<int> SearchRadius { get; set; } = new RangeNode<int>(30, 10, 150);
 }
 
 public class DebugSettings

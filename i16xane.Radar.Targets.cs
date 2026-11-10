@@ -1,23 +1,21 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Globalization;
-using System.IO;
 using System.Linq;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using ExileCore.PoEMemory.Components;
 using ExileCore.PoEMemory.MemoryObjects;
 using ExileCore.Shared.Helpers;
 using GameOffsets.Native;
-using Newtonsoft.Json;
 using SharpDX;
 using Vector2 = System.Numerics.Vector2;
 
 namespace I16xaNeRadar;
 
 /// <summary>
-/// Point-of-interest discovery (targets.json, same format as the original Radar) and pathfinding.
+/// Finding custom points in the current layout (tiles, objects, rooms, coordinates) and pathfinding to them.
 /// </summary>
 public partial class I16xaNeRadar
 {
@@ -35,44 +33,24 @@ public partial class I16xaNeRadar
         new Color(220, 150, 60),  // amber
     ];
 
-    private ConcurrentDictionary<string, List<TargetDescription>> _targetDescriptions = new();
-    private Dictionary<string, TargetDescription> _targetDescriptionsInArea = new();
-    private List<(System.Text.RegularExpressions.Regex Regex, TargetDescription Target)> _currentZoneTargetEntityPaths = [];
+    /// <summary>Tile names/paths and seen object paths of the zone with their grid cells.</summary>
     private ConcurrentDictionary<string, List<Vector2i>> _allTargetLocations = new();
+
+    /// <summary>Point id -> where it was found in this zone.</summary>
     private ConcurrentDictionary<string, TargetLocations> _clusteredTargetLocations = new();
+
     private ConcurrentDictionary<string, List<Room>> _rooms = new();
+    private List<(Regex Regex, CustomPoint Point)> _entityPoints = [];
     private ConcurrentDictionary<Vector2, RouteState> _routes = new();
     private ConcurrentDictionary<Vector2, byte> _requestedRoutes = new();
-    private ConcurrentDictionary<Vector2, Func<Color>> _locationColors = new();
     private ConcurrentDictionary<Vector2, CancellationTokenSource> _routeCts = new();
 
     private CancellationTokenSource _findPathsCts = new();
     private PathFinder _pathFinder;
-    private int _paletteIndex;
-
-    private void LoadTargets()
-    {
-        var fileText = File.ReadAllText(TargetsFile);
-        var descriptions = JsonConvert.DeserializeObject<ConcurrentDictionary<string, List<TargetDescription>>>(fileText);
-        foreach (var (areaKey, list) in descriptions)
-        foreach (var description in list)
-            description.AreaKey = areaKey;
-        _targetDescriptions = descriptions;
-    }
 
     private void ScanArea()
     {
         var data = GameController.IngameState.Data;
-        _targetDescriptionsInArea = _targetDescriptions
-            .Where(x => x.Key.ToLikeRegex().IsMatch(GameController.Area.CurrentArea.Area.Id))
-            .SelectMany(x => x.Value)
-            .DistinctBy(x => x.EqualityId)
-            .ToDictionary(x => x.EqualityId);
-        _currentZoneTargetEntityPaths = _targetDescriptionsInArea.Values
-            .Where(x => x.TargetType == TargetType.Entity)
-            .DistinctBy(x => x.Name)
-            .Select(x => (x.Name.ToLikeRegex(), x))
-            .ToList();
         _allTargetLocations = GetTileTargets();
         _rooms = new ConcurrentDictionary<string, List<Room>>(data.AreaGraphs
             .SelectMany(x => x.Rooms)
@@ -88,14 +66,10 @@ public partial class I16xaNeRadar
             .GroupBy(x => x.Name)
             .ToDictionary(x => x.Key, x => x.ToList()));
 
-        var clustered = new ConcurrentDictionary<string, TargetLocations>();
-        foreach (var target in _targetDescriptionsInArea.Values)
-        {
-            if (ClusterTarget(target) is { } locations)
-                clustered[target.EqualityId] = locations;
-        }
-
-        _clusteredTargetLocations = clustered;
+        _clusteredTargetLocations = new ConcurrentDictionary<string, TargetLocations>();
+        _entityPoints = [];
+        foreach (var point in CustomPointsInArea())
+            RegisterPoint(point, false);
     }
 
     private ConcurrentDictionary<string, List<Vector2i>> GetTileTargets()
@@ -111,46 +85,92 @@ public partial class I16xaNeRadar
             .ToDictionary(x => x.Key, x => x.Select(p => p.Coordinate).Distinct().ToList()));
     }
 
+    /// <summary>Remembers an object position; returns false if it was already known.</summary>
+    private bool RememberEntityPosition(string path, Vector2i pos)
+    {
+        var added = false;
+        _allTargetLocations.AddOrUpdate(path, _ =>
+        {
+            added = true;
+            return [pos];
+        }, (_, l) =>
+        {
+            if (l.Contains(pos)) return l;
+            added = true;
+            return [..l, pos];
+        });
+        return added;
+    }
+
+    /// <summary>Objects already loaded when an object-bound point is added or edited.</summary>
+    private void CollectEntityPositions(CustomPoint point)
+    {
+        var regex = Mask(point.Key);
+        foreach (var entity in GameController.Entities.ToList())
+        {
+            if (entity.GetComponent<Positioned>() is not { } positioned || string.IsNullOrEmpty(entity.Path)) continue;
+            if (regex.IsMatch(entity.Path)) RememberEntityPosition(entity.Path, positioned.GridPosNum.Truncate());
+        }
+    }
+
     public override void EntityAdded(Entity entity)
     {
-        if (_currentZoneTargetEntityPaths.Count == 0) return;
+        var entityPoints = _entityPoints;
+        if (entityPoints.Count == 0) return;
         var positioned = entity.GetComponent<Positioned>();
         if (positioned == null) return;
 
         var path = entity.Path;
-        if (_currentZoneTargetEntityPaths.FirstOrDefault(x => x.Regex.IsMatch(path)).Target is not { } targetDescription) return;
+        if (string.IsNullOrEmpty(path)) return;
+        var matches = entityPoints.Where(x => x.Regex.IsMatch(path)).Select(x => x.Point).ToList();
+        if (matches.Count == 0 || !RememberEntityPosition(path, positioned.GridPosNum.Truncate())) return;
 
-        var alreadyContains = false;
-        var pos = positioned.GridPosNum.Truncate();
-        _allTargetLocations.AddOrUpdate(path, _ => [pos],
-            // ReSharper disable once AssignmentInConditionalExpression
-            (_, l) => (alreadyContains = l.Contains(pos)) ? l : [..l, pos]);
-        if (alreadyContains) return;
-
-        var description = _targetDescriptionsInArea[targetDescription.EqualityId];
-        var oldValue = _clusteredTargetLocations.GetValueOrDefault(targetDescription.EqualityId);
-        var newValue = ClusterTarget(description);
-        if (newValue == null) return;
-        _clusteredTargetLocations[targetDescription.EqualityId] = newValue;
-        foreach (var location in newValue.Locations.Except(oldValue?.Locations ?? []))
+        foreach (var point in matches)
         {
-            AddRoute(location, newValue, entity);
+            var old = _clusteredTargetLocations.GetValueOrDefault(point.Id);
+            if (ResolveLocations(point) is not { Length: > 0 } locations) continue;
+            var target = new TargetLocations { Point = point, Locations = locations };
+            _clusteredTargetLocations[point.Id] = target;
+            foreach (var stale in (old?.Locations ?? []).Except(locations))
+            {
+                RemoveRoute(stale);
+                _hadRoute.Remove(stale);
+            }
+
+            foreach (var location in locations.Except(old?.Locations ?? []))
+                AddRoute(location, target, entity);
         }
     }
 
-    private TargetLocations ClusterTarget(TargetDescription target)
+    /// <summary>Where the point is in the current layout, or null if its binding is not here.</summary>
+    private Vector2[] ResolveLocations(CustomPoint point)
     {
-        var locations = (target.Alternatives ?? []).Prepend(target)
-            .Select(alt => ClusterTarget(alt.Name, alt.Rooms, alt.ExpectedCount))
-            .FirstOrDefault(x => x != null);
-        return locations == null ? null : new TargetLocations { Locations = locations, Target = target };
+        if (!point.IsBound) return [SnapToWalkable(new Vector2(point.X, point.Y))];
+        var cells = BindingCells(point.Bind, point.Key);
+        return cells.Count == 0 ? null : Cluster(cells, Math.Max(1, point.Count));
     }
 
-    private Vector2[] ClusterTarget(string targetName, string[] rooms, int expectedCount)
+    /// <summary>All grid cells matching a binding in the current zone.</summary>
+    private IReadOnlyCollection<Vector2i> BindingCells(BindKind kind, string key)
     {
-        var tileList = GetLocationsFromTilePattern(targetName, rooms);
-        if (tileList is not { Count: > 0 }) return null;
+        if (string.IsNullOrEmpty(key)) return [];
+        var regex = Mask(key);
+        if (kind == BindKind.Room)
+        {
+            // a room locates the point by the room centres
+            return _rooms
+                .Where(x => regex.IsMatch(x.Key))
+                .SelectMany(x => x.Value)
+                .Select(r => new Vector2i((r.MinX + r.MaxX) / 2, (r.MinY + r.MaxY) / 2))
+                .ToList();
+        }
 
+        return _allTargetLocations.Where(x => regex.IsMatch(x.Key)).SelectMany(x => x.Value).Distinct().ToList();
+    }
+
+    private Vector2[] Cluster(IReadOnlyCollection<Vector2i> cells, int expectedCount)
+    {
+        var tileList = cells.ToList();
         var clusterIndexes = KMeans.Cluster(tileList.Select(x => new Vector2d(x.X, x.Y)).ToArray(), expectedCount);
         var result = new List<Vector2>();
         foreach (var group in tileList.Zip(clusterIndexes).GroupBy(x => x.Second))
@@ -176,30 +196,13 @@ public partial class I16xaNeRadar
                 v = new Vector2(r.X, r.Y);
 
             if (!IsGridWalkable(v.Truncate()) &&
-                GetAllNeighborTiles(v.Truncate()).Where(IsGridWalkable).Select(x => (Vector2i?)x).FirstOrDefault() is { } walkable)
+                GetAllNeighborTiles(v.Truncate()).Take(20000).Where(IsGridWalkable).Select(x => (Vector2i?)x).FirstOrDefault() is { } walkable)
                 v = new Vector2(walkable.X, walkable.Y);
 
             result.Add(v);
         }
 
         return result.Distinct().ToArray();
-    }
-
-    private IReadOnlyCollection<Vector2i> GetLocationsFromTilePattern(string tilePattern, string[] rooms)
-    {
-        if (rooms is { Length: > 0 })
-        {
-            // a room list locates the target by the room centres
-            var roomRegexes = rooms.Select(x => x.ToLikeRegex()).ToList();
-            return _rooms
-                .Where(x => roomRegexes.Any(r => r.IsMatch(x.Key)))
-                .SelectMany(x => x.Value)
-                .Select(r => new Vector2i((r.MinX + r.MaxX) / 2, (r.MinY + r.MaxY) / 2))
-                .ToList();
-        }
-
-        var regex = tilePattern.ToLikeRegex();
-        return _allTargetLocations.Where(x => regex.IsMatch(x.Key)).SelectMany(x => x.Value).ToList();
     }
 
     private bool IsGridWalkable(Vector2i tile)
@@ -235,11 +238,6 @@ public partial class I16xaNeRadar
         }
     }
 
-    private static Color? ParseAbgr(string hex) =>
-        uint.TryParse(hex, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var abgr) ? Color.FromAbgr(abgr) : null;
-
-    private static string ToAbgrHex(Color color) => color.ToAbgr().ToString("X8");
-
     private void RemoveRoute(Vector2 target)
     {
         if (_routeCts.TryRemove(target, out var cts)) cts.Cancel();
@@ -249,15 +247,10 @@ public partial class I16xaNeRadar
 
     private void StartPathFinding()
     {
-        _paletteIndex = 0;
         _pathFinder = new PathFinder(_processedTerrainData, [1, 2, 3, 4, 5]);
         foreach (var target in _clusteredTargetLocations.Values)
-        {
-            foreach (var location in target.Locations)
-            {
-                AddRoute(location, target, null);
-            }
-        }
+        foreach (var location in target.Locations)
+            AddRoute(location, target, null);
     }
 
     private void StopPathFinding()
@@ -266,42 +259,22 @@ public partial class I16xaNeRadar
         _findPathsCts = new CancellationTokenSource();
         _routes = new ConcurrentDictionary<Vector2, RouteState>();
         _requestedRoutes = new ConcurrentDictionary<Vector2, byte>();
-        _locationColors = new ConcurrentDictionary<Vector2, Func<Color>>();
         _routeCts = new ConcurrentDictionary<Vector2, CancellationTokenSource>();
         _pathFinder = null;
     }
 
-    private Color NextPaletteColor() => Palette[Interlocked.Increment(ref _paletteIndex) % Palette.Length];
-
-    /// <summary>
-    /// One colour per target location, shared by its marker, path and legend entry,
-    /// and assigned as soon as the location is known (before a path is found).
-    /// </summary>
-    private Func<Color> ColorFor(Vector2 location, TargetDescription target) =>
-        _locationColors.GetOrAdd(location, _ =>
-        {
-            // colour from targets.json, read live so edits of user entries show at once
-            if (target.Color != null)
-                return () => ParseAbgr(target.Color) ?? Settings.Targets.DefaultColor.Value;
-
-            // a colour picked by the user (target editor) wins over the palette
-            var paletteColor = NextPaletteColor();
-            var key = target.EqualityId;
-            return () => OverrideColor(key) ?? (Settings.Targets.UsePalette ? paletteColor : Settings.Targets.DefaultColor.Value);
-        });
-
     private void AddRoute(Vector2 target, TargetLocations targetLocations, Entity entity)
     {
         var pf = _pathFinder;
-        if (pf == null || IsHidden(targetLocations.Target) || !_requestedRoutes.TryAdd(target, 0)) return;
+        var point = targetLocations.Point;
+        if (pf == null || !point.Enabled || !_requestedRoutes.TryAdd(target, 0)) return;
 
-        var color = ColorFor(target, targetLocations.Target);
         var routes = _routes;
-        // per-route token so a single route (e.g. a deleted custom point) can be stopped
+        // per-route token so a single route (e.g. a deleted point) can be stopped
         var cts = CancellationTokenSource.CreateLinkedTokenSource(_findPathsCts.Token);
         _routeCts[target] = cts;
         var token = cts.Token;
-        if (entity != null && targetLocations.Target.TargetType == TargetType.Entity)
+        if (entity != null && point.Bind == BindKind.Entity)
         {
             _ = Task.Run(async () =>
             {
@@ -313,7 +286,7 @@ public partial class I16xaNeRadar
             }, token);
         }
 
-        var state = new RouteState { Name = NameOf(targetLocations), Color = color };
+        var state = new RouteState { NameSource = () => point.Name, Color = () => point.Color };
         _ = Task.Run(() => FindPath(pf, target, path =>
         {
             if (path == null) return;

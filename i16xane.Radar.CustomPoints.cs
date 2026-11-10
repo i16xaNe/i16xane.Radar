@@ -1,29 +1,63 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text.RegularExpressions;
 using ExileCore;
 using GameOffsets.Native;
-using ImGuiNET;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Converters;
 using SharpDX;
 using Vector2 = System.Numerics.Vector2;
-using Vector4 = System.Numerics.Vector4;
 
 namespace I16xaNeRadar;
+
+/// <summary>What a point is attached to, so it is found again in a new layout of the zone.</summary>
+[JsonConverter(typeof(StringEnumConverter))]
+public enum BindKind
+{
+    /// <summary>Fixed map coordinates; only meaningful in the same layout (one instance, towns, hideout).</summary>
+    Coordinates,
+
+    /// <summary>A terrain tile by name or .tdt path.</summary>
+    Tile,
+
+    /// <summary>An object by metadata path (chest, shrine, NPC, transition...).</summary>
+    Entity,
+
+    /// <summary>The centre of a named room of the area graph.</summary>
+    Room,
+}
 
 public class CustomPoint
 {
     public string Id { get; set; } = Guid.NewGuid().ToString("N");
     public string Name { get; set; } = "";
+
+    /// <summary>Area id, or a mask with * and ? ("*" = every zone, "Map*" = every map).</summary>
     public string Area { get; set; } = "";
 
     /// <summary>Area hash of the one instance this point belongs to; null = every instance of the area.</summary>
     public uint? Instance { get; set; }
 
+    public BindKind Bind { get; set; }
+
+    /// <summary>Tile / object / room name for bound points; * and ? work as wildcards.</summary>
+    public string Key { get; set; }
+
+    /// <summary>How many marks to place when the binding is found in several places.</summary>
+    public int Count { get; set; } = 1;
+
+    /// <summary>Grid position: the point itself for coordinates, the spot it was placed at for bound points.</summary>
     public float X { get; set; }
+
     public float Y { get; set; }
+
+    /// <summary>0 = not set yet; a palette colour is assigned on load.</summary>
     public uint Rgba { get; set; }
+
+    public bool Enabled { get; set; } = true;
     public DateTime CreatedUtc { get; set; } = DateTime.UtcNow;
 
     [JsonIgnore]
@@ -32,60 +66,213 @@ public class CustomPoint
         get => Color.FromRgba(Rgba);
         set => Rgba = (uint)value.ToRgba();
     }
+
+    [JsonIgnore]
+    public bool IsBound => Bind != BindKind.Coordinates && !string.IsNullOrEmpty(Key);
 }
 
 /// <summary>
-/// User-placed points: a hotkey drops a point under the cursor on the large map (or at the player),
-/// a small in-game window edits it, and the plugin menu lists the points of the current zone.
-/// Points are regular targets, so they get a marker, a path and a legend entry.
+/// Every point on the radar is a custom point, stored in custom_points.json next to the settings.
+/// A hotkey drops one under the cursor on the large map, the editor window binds it to an object,
+/// tile or room, and the plugin menu lists them all.
 /// </summary>
 public partial class I16xaNeRadar
 {
-    private const string CustomPrefix = "custom:";
-    private const float HoverRadius = 14f;
+    private static readonly JsonSerializerSettings PointJson = new()
+    {
+        NullValueHandling = NullValueHandling.Ignore,
+        Formatting = Formatting.Indented,
+    };
+
+    private static readonly ConcurrentDictionary<string, Regex> MaskCache = new();
 
     private readonly object _customLock = new();
     private List<CustomPoint> _customPoints = [];
-    private readonly Dictionary<string, Vector2> _customLocations = new();
-    private readonly Dictionary<string, Vector2> _markerScreen = new();
     private bool _customDirty;
-    private float _customSavedAt;
+    private float _customDirtyAt;
 
-    private CustomPoint _editing;
-    private bool _editingIsNew;
-    private Vector2 _editorPos;
-    private bool _editorFocusName;
-    private MapProjection _lastProjection;
+    private string ConfigDir => ConfigDirectory ?? DirectoryFullName;
+    private string CustomPointsFile => Path.Combine(ConfigDir, "custom_points.json");
+    /// <summary>
+    /// The shipped point set for the plugin language: Russian names (default_points.ru.json) or the
+    /// original English ones (default_points.json), which is also the fallback.
+    /// </summary>
+    private string DefaultPointsFile
+    {
+        get
+        {
+            var english = Path.Combine(DirectoryFullName, "default_points.json");
+            var russian = Path.Combine(DirectoryFullName, "default_points.ru.json");
+            return Settings.Language == 0 && File.Exists(russian) ? russian : english;
+        }
+    }
+    private string DefaultsImportedMarker => Path.Combine(ConfigDir, "default_points.imported");
+    private string LegacyOverridesFile => Path.Combine(ConfigDir, "target_overrides.json");
 
-    private string CustomPointsFile => Path.Combine(ConfigDirectory ?? DirectoryFullName, "custom_points.json");
+    private string CurrentAreaId => GameController.Area.CurrentArea?.Area?.Id ?? "";
+    private uint CurrentAreaHash => GameController.IngameState.Data.CurrentAreaHash;
+
+    private static Regex Mask(string pattern) => MaskCache.GetOrAdd(pattern ?? "", p => p.ToLikeRegex());
+
+    private static bool IsMask(string pattern) => pattern != null && pattern.IndexOfAny(['*', '?']) >= 0;
+
+    #region Storage
 
     private void LoadCustomPoints()
     {
+        List<CustomPoint> points = [];
         try
         {
-            if (!File.Exists(CustomPointsFile)) return;
-            var points = JsonConvert.DeserializeObject<List<CustomPoint>>(File.ReadAllText(CustomPointsFile)) ?? [];
-            // instance-only points are useless once that instance is gone; keep the file small
-            points.RemoveAll(p => p.Instance != null && DateTime.UtcNow - p.CreatedUtc > TimeSpan.FromDays(7));
-            lock (_customLock) _customPoints = points;
+            if (File.Exists(CustomPointsFile))
+                points = JsonConvert.DeserializeObject<List<CustomPoint>>(File.ReadAllText(CustomPointsFile)) ?? [];
         }
         catch (Exception ex)
         {
+            // keep the broken file for the user instead of overwriting it with an empty list
             DebugWindow.LogError($"i16xane.Radar: failed to load custom points: {ex.Message}");
+            try { File.Copy(CustomPointsFile, CustomPointsFile + ".broken", true); } catch { /* best effort */ }
+        }
+
+        // instance-only points are useless once that instance is gone; keep the file small
+        points.RemoveAll(p => p.Instance != null && DateTime.UtcNow - p.CreatedUtc > TimeSpan.FromDays(7));
+        foreach (var p in points)
+        {
+            p.Name ??= "";
+            p.Area ??= "";
+            p.Count = Math.Max(1, p.Count);
+        }
+
+        var imported = ImportDefaultPoints(points);
+        AssignMissingColors(points);
+        lock (_customLock) _customPoints = points;
+        if (imported) SaveCustomPoints();
+    }
+
+    /// <summary>
+    /// One-time move of the points that used to live in targets.json (shipped as default_points.json),
+    /// together with the renames, colours and hidden flags from the old target_overrides.json.
+    /// </summary>
+    private bool ImportDefaultPoints(List<CustomPoint> points)
+    {
+        if (File.Exists(DefaultsImportedMarker) || !File.Exists(DefaultPointsFile)) return false;
+        try
+        {
+            var defaults = ReadDefaultPoints();
+            var overrides = new Dictionary<string, LegacyOverride>();
+            if (File.Exists(LegacyOverridesFile))
+                overrides = (JsonConvert.DeserializeObject<List<LegacyOverride>>(File.ReadAllText(LegacyOverridesFile)) ?? [])
+                    .Where(x => x.Key != null)
+                    .GroupBy(x => x.Key)
+                    .ToDictionary(x => x.Key, x => x.Last());
+
+            var existing = points.Select(BindingIdentity).ToHashSet();
+            var added = 0;
+            foreach (var point in defaults)
+            {
+                if (!existing.Add(BindingIdentity(point))) continue;
+
+                // old overrides were keyed by "<name>#<rooms>" and applied in every zone
+                var legacyKey = point.Bind == BindKind.Room ? $"#{point.Key}" : $"{point.Key}#";
+                if (overrides.TryGetValue(legacyKey, out var o))
+                {
+                    if (!string.IsNullOrWhiteSpace(o.Name)) point.Name = o.Name;
+                    if (o.Rgba is { } rgba) point.Rgba = rgba;
+                    if (o.Hidden) point.Enabled = false;
+                }
+
+                points.Add(point);
+                added++;
+            }
+
+            Directory.CreateDirectory(ConfigDir);
+            File.WriteAllText(DefaultsImportedMarker, $"{DateTime.Now:O}: {added} points imported\n");
+            if (File.Exists(LegacyOverridesFile)) File.Move(LegacyOverridesFile, LegacyOverridesFile + ".imported", true);
+            DebugWindow.LogMsg($"i16xane.Radar: added {added} points from {Path.GetFileName(DefaultPointsFile)}");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            DebugWindow.LogError($"i16xane.Radar: failed to import default points: {ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>The shipped set for the current language, with fresh ids.</summary>
+    private List<CustomPoint> ReadDefaultPoints()
+    {
+        var points = JsonConvert.DeserializeObject<List<CustomPoint>>(File.ReadAllText(DefaultPointsFile)) ?? [];
+        foreach (var point in points)
+        {
+            point.Id = Guid.NewGuid().ToString("N");
+            point.CreatedUtc = DateTime.UtcNow;
+            point.Count = Math.Max(1, point.Count);
+            point.Name ??= point.Key ?? "";
+            point.Area ??= "";
+        }
+
+        return points;
+    }
+
+    /// <summary>Replaces every point with the shipped set for the current language (menu button).</summary>
+    private void ResetToDefaultPoints()
+    {
+        try
+        {
+            var points = ReadDefaultPoints();
+            AssignMissingColors(points);
+            List<CustomPoint> old;
+            lock (_customLock)
+            {
+                old = _customPoints;
+                _customPoints = points;
+            }
+
+            // keep the replaced list next to the file, in case the reset was a mistake
+            if (File.Exists(CustomPointsFile)) File.Copy(CustomPointsFile, CustomPointsFile + ".before-reset", true);
+            _editor = null;
+            foreach (var point in old) UnregisterPoint(point);
+            foreach (var point in points) RefreshPoint(point);
+            SaveCustomPoints();
+        }
+        catch (Exception ex)
+        {
+            DebugWindow.LogError($"i16xane.Radar: failed to reset points: {ex.Message}");
+        }
+    }
+
+    private sealed class LegacyOverride
+    {
+        public string Key { get; set; }
+        public string Name { get; set; }
+        public uint? Rgba { get; set; }
+        public bool Hidden { get; set; }
+    }
+
+    private static string BindingIdentity(CustomPoint p) =>
+        p.IsBound ? $"{p.Area}|{p.Bind}|{p.Key}".ToLowerInvariant() : $"{p.Area}|{p.Instance}|{p.X:0}|{p.Y:0}";
+
+    /// <summary>Distinct palette colours inside each zone for points that have none.</summary>
+    private static void AssignMissingColors(List<CustomPoint> points)
+    {
+        foreach (var group in points.GroupBy(p => p.Area))
+        {
+            var index = 0;
+            foreach (var point in group.Where(p => p.Rgba == 0))
+                point.Color = Palette[index++ % Palette.Length];
         }
     }
 
     private void SaveCustomPoints()
     {
+        _customDirty = false;
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(CustomPointsFile)!);
+            Directory.CreateDirectory(ConfigDir);
             string json;
-            lock (_customLock) json = JsonConvert.SerializeObject(_customPoints, Formatting.Indented);
-            File.WriteAllText(CustomPointsFile, json);
-            SaveOverrides();
-            _customDirty = false;
-            _customSavedAt = Anim.Now;
+            lock (_customLock) json = JsonConvert.SerializeObject(_customPoints, PointJson);
+            var temp = CustomPointsFile + ".tmp";
+            File.WriteAllText(temp, json);
+            File.Move(temp, CustomPointsFile, true);
         }
         catch (Exception ex)
         {
@@ -93,239 +280,128 @@ public partial class I16xaNeRadar
         }
     }
 
-    private void SaveCustomPointsSoon() => _customDirty = true;
+    /// <summary>Debounced save for edits made while typing.</summary>
+    private void SaveCustomPointsSoon()
+    {
+        _customDirty = true;
+        _customDirtyAt = Anim.Now;
+    }
 
-    private string CurrentAreaId => GameController.Area.CurrentArea?.Area?.Id ?? "";
-    private uint CurrentAreaHash => GameController.IngameState.Data.CurrentAreaHash;
+    private void FlushCustomPoints()
+    {
+        if (_customDirty && Anim.Now - _customDirtyAt > 1.5f) SaveCustomPoints();
+    }
+
+    public override void OnClose()
+    {
+        if (_customDirty) SaveCustomPoints();
+        base.OnClose();
+    }
+
+    #endregion
+
+    #region Points in the current zone
+
+    private static bool AppliesTo(CustomPoint p, string areaId, uint hash) =>
+        (p.Instance == null || p.Instance == hash) &&
+        (IsMask(p.Area) ? Mask(p.Area).IsMatch(areaId) : string.Equals(p.Area, areaId, StringComparison.OrdinalIgnoreCase));
+
+    private bool AppliesToCurrentArea(CustomPoint p) => AppliesTo(p, CurrentAreaId, CurrentAreaHash);
 
     private List<CustomPoint> CustomPointsInArea()
     {
         var area = CurrentAreaId;
         var hash = CurrentAreaHash;
-        lock (_customLock)
-            return _customPoints.Where(p => p.Area == area && (p.Instance == null || p.Instance == hash)).ToList();
+        lock (_customLock) return _customPoints.Where(p => AppliesTo(p, area, hash)).ToList();
     }
 
-    /// <summary>Called from ScanArea after the regular targets are clustered.</summary>
-    private void RegisterCustomPointsInArea()
+    private CustomPoint FindPoint(string id)
     {
-        _customLocations.Clear();
-        if (!Settings.CustomPoints.Enable) return;
-        foreach (var point in CustomPointsInArea()) RegisterCustomPoint(point, false);
+        lock (_customLock) return _customPoints.FirstOrDefault(p => p.Id == id);
     }
 
-    private void RegisterCustomPoint(CustomPoint point, bool startRoute)
+    /// <summary>Finds where a point is in the zone and (optionally) starts its routes.</summary>
+    private void RegisterPoint(CustomPoint point, bool startRoutes)
     {
-        if (_areaDimensions is not { } dims) return;
-        var cell = new Vector2i(Math.Clamp((int)point.X, 0, dims.X - 1), Math.Clamp((int)point.Y, 0, dims.Y - 1));
-        if (!IsGridWalkable(cell) && GetAllNeighborTiles(cell).Take(20000).Where(IsGridWalkable).Select(x => (Vector2i?)x).FirstOrDefault() is { } walkable)
-            cell = walkable;
+        UnregisterPoint(point);
+        if (_areaDimensions == null || !point.Enabled) return;
 
-        var location = new Vector2(cell.X, cell.Y);
-        var key = CustomPrefix + point.Id;
-        var targetLocations = new TargetLocations
+        if (point.Bind == BindKind.Entity && point.IsBound)
         {
-            Locations = [location],
-            Target = new TargetDescription { Name = key, DisplayName = point.Name },
-        };
-        _clusteredTargetLocations[key] = targetLocations;
-        _locationColors[location] = () => point.Color;
-        _customLocations[point.Id] = location;
-        _markerSeenAt.TryRemove(location, out _);
-        _vanishing.Remove(location);
-        if (startRoute) AddRoute(location, targetLocations, null);
-    }
-
-    private CustomPoint AddCustomPoint(Vector2 grid)
-    {
-        var s = Settings.CustomPoints;
-        var point = new CustomPoint
-        {
-            Area = CurrentAreaId,
-            Instance = s.InstanceOnlyByDefault ? CurrentAreaHash : null,
-            X = grid.X,
-            Y = grid.Y,
-            Color = s.DefaultColor.Value,
-        };
-        lock (_customLock)
-        {
-            point.Name = $"{T("Точка", "Point")} {_customPoints.Count(p => p.Area == point.Area) + 1}";
-            _customPoints.Add(point);
+            _entityPoints = [.._entityPoints, (Mask(point.Key), point)];
+            if (startRoutes) CollectEntityPositions(point);
         }
 
-        RegisterCustomPoint(point, true);
-        SaveCustomPoints();
-        return point;
+        var locations = ResolveLocations(point);
+        if (locations is not { Length: > 0 }) return;
+
+        var target = new TargetLocations { Point = point, Locations = locations };
+        _clusteredTargetLocations[point.Id] = target;
+        foreach (var location in locations)
+        {
+            _markerSeenAt.TryRemove(location, out _);
+            _vanishing.Remove(location);
+            if (startRoutes) AddRoute(location, target, null);
+        }
     }
 
-    private void DeleteCustomPoint(CustomPoint point)
+    private void UnregisterPoint(CustomPoint point)
     {
-        lock (_customLock) _customPoints.Remove(point);
-        _clusteredTargetLocations.TryRemove(CustomPrefix + point.Id, out _);
-        if (_customLocations.Remove(point.Id, out var location))
+        _entityPoints = _entityPoints.Where(x => x.Point != point).ToList();
+        if (!_clusteredTargetLocations.TryRemove(point.Id, out var target)) return;
+        foreach (var location in target.Locations)
         {
+            // another point may share the spot
+            if (_clusteredTargetLocations.Values.Any(t => t.Locations.Contains(location))) continue;
             RemoveRoute(location);
             _hadRoute.Remove(location);
         }
+    }
 
-        if (_editing == point) _editing = null;
+    /// <summary>Re-applies a point after it was edited: shows, moves or removes it in the current zone.</summary>
+    private void RefreshPoint(CustomPoint point)
+    {
+        if (GameController.Game.IsInGameState && AppliesToCurrentArea(point)) RegisterPoint(point, true);
+        else UnregisterPoint(point);
+    }
+
+    private void AddPoint(CustomPoint point)
+    {
+        lock (_customLock) _customPoints.Add(point);
+        RefreshPoint(point);
         SaveCustomPoints();
     }
 
-    private void RenameCustomPoint(CustomPoint point, string name)
+    private void DeletePoint(CustomPoint point)
     {
-        point.Name = name;
-        if (_clusteredTargetLocations.TryGetValue(CustomPrefix + point.Id, out var targetLocations))
-            targetLocations.Target.DisplayName = name;
-        if (_customLocations.TryGetValue(point.Id, out var location) && _routes.TryGetValue(location, out var route))
-            route.Name = name;
-        SaveCustomPointsSoon();
+        lock (_customLock) _customPoints.Remove(point);
+        UnregisterPoint(point);
+        if (_editor?.Point == point) _editor = null;
+        SaveCustomPoints();
     }
 
-    private void OpenEditor(CustomPoint point, bool isNew)
+    private void SetPointEnabled(CustomPoint point, bool enabled)
     {
-        _editingTargetKey = null;
-        _editing = point;
-        _editingIsNew = isNew;
-        _editorPos = ImGui.GetMousePos() + new Vector2(16, 16);
-        _editorFocusName = isNew;
+        point.Enabled = enabled;
+        RefreshPoint(point);
+        SaveCustomPoints();
     }
 
-    /// <summary>Render thread: hotkey adds a point under the cursor or opens the one being hovered.</summary>
-    private void HandleCustomPointHotkey(bool largeMapVisible)
+    private string NewPointName(string area)
     {
-        var s = Settings.CustomPoints;
-        if (!s.Enable || !s.Hotkey.PressedOnce()) return;
-        if (GameController.Game.IngameState.Data.LocalPlayer == null || _areaDimensions == null) return;
+        int count;
+        lock (_customLock) count = _customPoints.Count(p => p.Area == area && !p.IsBound);
+        return $"{T("Точка", "Point")} {count + 1}";
+    }
 
-        var mouse = ImGui.GetMousePos();
-        var hovered = _markerScreen
-            .Where(x => Vector2.Distance(x.Value, mouse) <= HoverRadius)
-            .OrderBy(x => Vector2.Distance(x.Value, mouse))
-            .Select(x => x.Key)
-            .FirstOrDefault();
-        if (hovered != null)
-        {
-            if (IsCustom(hovered))
-            {
-                CustomPoint point;
-                lock (_customLock) point = _customPoints.FirstOrDefault(p => CustomPrefix + p.Id == hovered);
-                if (point != null) OpenEditor(point, false);
-            }
-            else
-            {
-                // standard target: rename / recolour / hide
-                _editing = null;
-                _editingTargetKey = hovered;
-                _editorPos = mouse + new Vector2(16, 16);
-            }
-
-            return;
-        }
-
-        var grid = largeMapVisible && _lastProjection != null && _rect.Contains(mouse.X, mouse.Y)
-            ? _lastProjection.FromScreen(mouse)
-            : GetPlayerGrid();
+    private Vector2 SnapToWalkable(Vector2 grid)
+    {
         var dims = _areaDimensions.Value;
-        if (grid.X < 0 || grid.Y < 0 || grid.X >= dims.X || grid.Y >= dims.Y) return;
-
-        OpenDraft(grid, mouse);
+        var cell = new Vector2i(Math.Clamp((int)grid.X, 0, dims.X - 1), Math.Clamp((int)grid.Y, 0, dims.Y - 1));
+        if (!IsGridWalkable(cell) && GetAllNeighborTiles(cell).Take(20000).Where(IsGridWalkable).Select(x => (Vector2i?)x).FirstOrDefault() is { } walkable)
+            cell = walkable;
+        return new Vector2(cell.X, cell.Y);
     }
 
-    private static Vector4 ToVec4(Color c) => new(c.R / 255f, c.G / 255f, c.B / 255f, c.A / 255f);
-    private static Color FromVec4(Vector4 v) => new(v.X, v.Y, v.Z, v.W);
-
-    /// <summary>Colour picker followed by the PoE palette as one-click swatches.</summary>
-    private static bool ColorRow(string id, ref Color color)
-    {
-        var changed = false;
-        var v = ToVec4(color);
-        if (ImGui.ColorEdit4($"##color{id}", ref v, ImGuiColorEditFlags.NoInputs | ImGuiColorEditFlags.AlphaBar))
-        {
-            color = FromVec4(v);
-            changed = true;
-        }
-
-        for (var i = 0; i < Palette.Length; i++)
-        {
-            ImGui.SameLine(0, 4);
-            if (ImGui.ColorButton($"##swatch{id}{i}", ToVec4(Palette[i]), ImGuiColorEditFlags.NoTooltip, new Vector2(16, 16)))
-            {
-                color = Palette[i];
-                changed = true;
-            }
-        }
-
-        return changed;
-    }
-
-    private void DrawColorChoice(string id, CustomPoint point)
-    {
-        var color = point.Color;
-        if (!ColorRow(id, ref color)) return;
-        point.Color = color;
-        SaveCustomPointsSoon();
-    }
-    private void DrawInstanceToggle(string id, CustomPoint point)
-    {
-        var instanceOnly = point.Instance != null;
-        if (ImGui.Checkbox($"{T("Только этот заход", "This instance only")}##{id}", ref instanceOnly))
-        {
-            point.Instance = instanceOnly ? CurrentAreaHash : null;
-            SaveCustomPointsSoon();
-        }
-
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip(T("Включено: точка пропадёт в новой копии зоны.\nВыключено: точка будет в этой зоне всегда (города, убежище).", "On: the point is gone in a new copy of the zone.\nOff: it stays in this zone (towns, hideout)."));
-    }
-
-    /// <summary>Render thread: in-game editor window for the point being edited.</summary>
-    private void DrawCustomPointEditor()
-    {
-        if (_customDirty && Anim.Now - _customSavedAt > 1.5f) SaveCustomPoints();
-        DrawTargetEditor();
-        var point = _editing;
-        if (point == null) return;
-
-        ImGui.SetNextWindowPos(_editorPos, ImGuiCond.Appearing);
-        var open = true;
-        if (ImGui.Begin(T("Своя точка", "Custom point") + "###I16xaNeRadarEditor", ref open,
-                ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoCollapse | ImGuiWindowFlags.NoSavedSettings))
-        {
-            ImGui.TextDisabled(_editingIsNew ? T("Новая точка добавлена", "New point added") : T("Редактирование точки", "Edit point"));
-
-            var name = point.Name;
-            if (_editorFocusName)
-            {
-                ImGui.SetKeyboardFocusHere();
-                _editorFocusName = false;
-            }
-
-            ImGui.SetNextItemWidth(220);
-            if (ImGui.InputText(T("Название", "Name"), ref name, 64)) RenameCustomPoint(point, name);
-
-            ImGui.TextUnformatted(T("Цвет", "Colour"));
-            DrawColorChoice("editor", point);
-            DrawInstanceToggle("editor", point);
-
-            ImGui.Separator();
-            if (ImGui.Button(T("Готово", "Done")) || ImGui.IsKeyPressed(ImGuiKey.Enter) || ImGui.IsKeyPressed(ImGuiKey.KeypadEnter))
-                open = false;
-            ImGui.SameLine();
-            if (ImGui.Button(T("Удалить точку", "Delete point")))
-            {
-                DeleteCustomPoint(point);
-                open = false;
-            }
-
-            ImGui.TextDisabled($"{Settings.CustomPoints.Hotkey.Value} {T("над точкой — снова открыть это окно", "over the point reopens this window")}");
-        }
-
-        ImGui.End();
-        if (!open)
-        {
-            _editing = null;
-            SaveCustomPoints();
-        }
-    }
+    #endregion
 }
