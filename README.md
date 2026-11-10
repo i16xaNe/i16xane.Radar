@@ -24,11 +24,16 @@ Map overlay plugin for ExileApi (Path of Exile): map outline, points of interest
 
 Settings and the point list live in the plugin menu (F12).
 
-`targets.json` is no longer used. A default point set is copied into your points once, on the first start,
-and picked by the plugin language: `default_points.ru.json` (Russian names) for Русский, `default_points.json`
-(the original English targets) for English. Renames, colours and hidden flags from an old `target_overrides.json`
-are applied on that import (hidden targets come over as disabled points). After that the sets are only read again
-from the menu button that replaces all points with the set of the current language.
+`targets.json` is no longer used. Each UI language keeps its own point list and switching the language swaps it:
+
+| Language | Point list (config folder) | Starts from |
+|---|---|---|
+| Русский | `custom_points.json` | `default_points.ru.json` (Russian names) |
+| English | `custom_points.en.json` | `default_points.json` (the original English targets) |
+
+A list is filled from its default set the first time that language is used. Renames, colours and hidden flags from
+an old `target_overrides.json` go to the Russian list (hidden targets come over as disabled points). A menu button
+resets the current language's list to its default set.
 
 ## Build
 

@@ -25,7 +25,11 @@ public partial class I16xaNeRadar
         var language = Settings.Language;
         ImGui.SetNextItemWidth(140);
         if (ImGui.Combo("Language / Язык", ref language, ["Русский", "English"], 2)) Settings.Language = language;
+        Tip(Settings.Language == 1
+            ? "Each language has its own point list; switching swaps them"
+            : "У каждого языка свой список точек; при смене языка они переключаются");
         Loc.En = Settings.Language == 1;
+        SyncPointsLanguage();
 
         if (!ImGui.BeginTabBar("##I16xaNeRadarTabs")) return;
         Tab(T("Карта", "Map") + "###map", DrawMapTab);
@@ -297,10 +301,10 @@ public partial class I16xaNeRadar
     {
         Section(T("Стандартный набор точек", "Default point set"));
         ImGui.TextWrapped(T(
-            "При первом запуске точки берутся из набора для языка плагина: русский — с русскими названиями, English — исходный английский. " +
-            "Сменили язык и хотите другой набор — загрузите его здесь.",
-            "On the first start points come from the set for the plugin language: Russian names for Русский, the original English set for English. " +
-            "Changed the language and want the other set? Load it here."));
+            "У каждого языка свой список точек: при смене языка список переключается. Русский начинается с набора с русскими названиями, English — с исходного английского. " +
+            "Кнопка ниже возвращает список этого языка к стандартному набору.",
+            "Each language has its own point list, swapped when the language changes. Русский starts from the set with Russian names, English from the original English set. " +
+            "The button below resets this language's list to its default set."));
 
         if (!_confirmReset)
         {
@@ -309,8 +313,8 @@ public partial class I16xaNeRadar
         }
 
         ImGui.TextColored(new System.Numerics.Vector4(1f, 0.65f, 0.4f, 1f),
-            T("Все ваши точки будут заменены. Старый список сохранится в custom_points.json.before-reset.",
-                "All your points will be replaced. The old list is kept in custom_points.json.before-reset."));
+            T($"Все точки этого языка будут заменены. Старый список сохранится в {System.IO.Path.GetFileName(CustomPointsFile)}.before-reset.",
+                $"All points of this language will be replaced. The old list is kept in {System.IO.Path.GetFileName(CustomPointsFile)}.before-reset."));
         ImGui.PushStyleColor(ImGuiCol.Button, new System.Numerics.Vector4(0.55f, 0.15f, 0.12f, 1f));
         if (ImGui.Button(T("Да, заменить", "Yes, replace")))
         {

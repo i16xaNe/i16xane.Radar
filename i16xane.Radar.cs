@@ -169,6 +169,7 @@ public partial class I16xaNeRadar : BaseSettingsPlugin<I16xaNeRadarSettings>
     public override void Render()
     {
         Loc.En = Settings.Language == 1;
+        SyncPointsLanguage();
         var now = Anim.Now;
         _dt = float.IsNaN(_lastFrameAt) ? 0 : Math.Clamp(now - _lastFrameAt, 0, 0.1f);
         _lastFrameAt = now;

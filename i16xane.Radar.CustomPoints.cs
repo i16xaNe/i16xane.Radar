@@ -91,22 +91,28 @@ public partial class I16xaNeRadar
     private bool _customDirty;
     private float _customDirtyAt;
 
-    private string ConfigDir => ConfigDirectory ?? DirectoryFullName;
-    private string CustomPointsFile => Path.Combine(ConfigDir, "custom_points.json");
     /// <summary>
-    /// The shipped point set for the plugin language: Russian names (default_points.ru.json) or the
-    /// original English ones (default_points.json), which is also the fallback.
+    /// Every UI language has its own point list: 0 = Русский (custom_points.json, seeded from
+    /// default_points.ru.json), 1 = English (custom_points.en.json, seeded from default_points.json,
+    /// the original targets.json). Switching the language swaps the list.
     /// </summary>
+    private int _pointsLanguage = -1;
+
+    private bool PointsEnglish => _pointsLanguage == 1;
+    private string ConfigDir => ConfigDirectory ?? DirectoryFullName;
+    private string CustomPointsFile => Path.Combine(ConfigDir, PointsEnglish ? "custom_points.en.json" : "custom_points.json");
+
     private string DefaultPointsFile
     {
         get
         {
             var english = Path.Combine(DirectoryFullName, "default_points.json");
             var russian = Path.Combine(DirectoryFullName, "default_points.ru.json");
-            return Settings.Language == 0 && File.Exists(russian) ? russian : english;
+            return !PointsEnglish && File.Exists(russian) ? russian : english;
         }
     }
-    private string DefaultsImportedMarker => Path.Combine(ConfigDir, "default_points.imported");
+
+    private string DefaultsImportedMarker => Path.Combine(ConfigDir, PointsEnglish ? "default_points.en.imported" : "default_points.imported");
     private string LegacyOverridesFile => Path.Combine(ConfigDir, "target_overrides.json");
 
     private string CurrentAreaId => GameController.Area.CurrentArea?.Area?.Id ?? "";
@@ -118,8 +124,19 @@ public partial class I16xaNeRadar
 
     #region Storage
 
+    /// <summary>Loads the point list of the current UI language once it differs from the loaded one.</summary>
+    private void SyncPointsLanguage()
+    {
+        if (Settings.Language == _pointsLanguage) return;
+        if (_customDirty) SaveCustomPoints(); // still the old language's file
+        LoadCustomPoints();
+        _editor = null;
+        if (_areaDimensions != null && GameController.Game.IsInGameState) RescanArea();
+    }
+
     private void LoadCustomPoints()
     {
+        _pointsLanguage = Settings.Language == 1 ? 1 : 0;
         List<CustomPoint> points = [];
         try
         {
@@ -159,7 +176,8 @@ public partial class I16xaNeRadar
         {
             var defaults = ReadDefaultPoints();
             var overrides = new Dictionary<string, LegacyOverride>();
-            if (File.Exists(LegacyOverridesFile))
+            // the old overrides hold the Russian renames, so they belong to the Russian list
+            if (!PointsEnglish && File.Exists(LegacyOverridesFile))
                 overrides = (JsonConvert.DeserializeObject<List<LegacyOverride>>(File.ReadAllText(LegacyOverridesFile)) ?? [])
                     .Where(x => x.Key != null)
                     .GroupBy(x => x.Key)
@@ -186,7 +204,7 @@ public partial class I16xaNeRadar
 
             Directory.CreateDirectory(ConfigDir);
             File.WriteAllText(DefaultsImportedMarker, $"{DateTime.Now:O}: {added} points imported\n");
-            if (File.Exists(LegacyOverridesFile)) File.Move(LegacyOverridesFile, LegacyOverridesFile + ".imported", true);
+            if (!PointsEnglish && File.Exists(LegacyOverridesFile)) File.Move(LegacyOverridesFile, LegacyOverridesFile + ".imported", true);
             DebugWindow.LogMsg($"i16xane.Radar: added {added} points from {Path.GetFileName(DefaultPointsFile)}");
             return true;
         }
