@@ -29,14 +29,40 @@ public partial class I16xaNeRadar
         SyncPointsLanguage();
         ImGui.Spacing();
 
-        if (!ImGui.BeginTabBar("##I16xaNeRadarTabs")) return;
-        Tab(T("Карта", "Map") + "###map", DrawMapTab);
-        Tab(T("Пути", "Paths") + "###paths", DrawPathsTab);
-        Tab(T("Подписи и легенда", "Labels & legend") + "###labels", DrawLabelsTab);
-        Tab(T("Анимации", "Animations") + "###anim", DrawAnimationTab);
-        Tab(T("Точки", "Points") + "###points", DrawPointsTab);
-        Tab(T("Прочее", "Other") + "###misc", DrawMiscTab);
-        ImGui.EndTabBar();
+        var pushed = PushThemedTabColors();
+        if (ImGui.BeginTabBar("##I16xaNeRadarTabs"))
+        {
+            Tab(T("Карта", "Map") + "###map", DrawMapTab);
+            Tab(T("Пути", "Paths") + "###paths", DrawPathsTab);
+            Tab(T("Подписи и легенда", "Labels & legend") + "###labels", DrawLabelsTab);
+            Tab(T("Анимации", "Animations") + "###anim", DrawAnimationTab);
+            Tab(T("Точки", "Points") + "###points", DrawPointsTab);
+            Tab(T("Прочее", "Other") + "###misc", DrawMiscTab);
+            ImGui.EndTabBar();
+        }
+
+        ImGui.PopStyleColor(pushed);
+    }
+
+    private static System.Numerics.Vector4 StyleColor(ImGuiCol col) => ImGui.GetStyle().Colors[(int)col];
+
+    /// <summary>
+    /// Many ExileApi themes (Default, Sakura...) leave the tab colours at the stock ImGui blue.
+    /// Then the tabs take the theme's header and button colours, so they match the rest of the menu.
+    /// A theme with its own tab colours is left alone. Returns how many colours were pushed.
+    /// </summary>
+    private static int PushThemedTabColors()
+    {
+        var tab = StyleColor(ImGuiCol.Tab);
+        var stockBlue = MathF.Abs(tab.X - 0.18f) < 0.03f && MathF.Abs(tab.Y - 0.35f) < 0.03f && MathF.Abs(tab.Z - 0.58f) < 0.03f;
+        if (!stockBlue) return 0;
+
+        ImGui.PushStyleColor(ImGuiCol.Tab, StyleColor(ImGuiCol.Header));
+        ImGui.PushStyleColor(ImGuiCol.TabHovered, StyleColor(ImGuiCol.ButtonHovered));
+        ImGui.PushStyleColor(ImGuiCol.TabActive, StyleColor(ImGuiCol.Button));
+        ImGui.PushStyleColor(ImGuiCol.TabUnfocused, StyleColor(ImGuiCol.Header));
+        ImGui.PushStyleColor(ImGuiCol.TabUnfocusedActive, StyleColor(ImGuiCol.Button));
+        return 5;
     }
 
     private static void Tab(string name, Action body)
@@ -53,8 +79,8 @@ public partial class I16xaNeRadar
         ImGui.ColorConvertFloat4ToU32(new System.Numerics.Vector4(r / 255f, g / 255f, b / 255f, a / 255f));
 
     /// <summary>
-    /// A flag + code button in the PoE gold style; the selected language is filled amber.
-    /// Flags are drawn with shapes because the HUD font has no flag emoji.
+    /// A flag + code button in the colours of the current ExileApi theme; the selected language uses
+    /// the theme's active button colour. Flags are drawn with shapes because the HUD font has no flag emoji.
     /// </summary>
     private void LanguageButton(string id, string label, int language, Action<ImDrawListPtr, Vector2, Vector2> drawFlag)
     {
@@ -68,15 +94,16 @@ public partial class I16xaNeRadar
         var hovered = ImGui.IsItemHovered();
 
         var dl = ImGui.GetWindowDrawList();
-        var background = selected ? Rgba(190, 105, 35) : hovered ? Rgba(150, 120, 70) : Rgba(110, 88, 52);
-        dl.AddRectFilled(pos, pos + size, background, 3);
-        dl.AddRect(pos, pos + size, selected ? Rgba(240, 190, 110) : Rgba(200, 170, 110, 160), 3);
+        var rounding = ImGui.GetStyle().FrameRounding;
+        var background = selected ? ImGuiCol.ButtonActive : hovered ? ImGuiCol.ButtonHovered : ImGuiCol.FrameBg;
+        dl.AddRectFilled(pos, pos + size, ImGui.GetColorU32(background), rounding);
+        dl.AddRect(pos, pos + size, ImGui.GetColorU32(selected ? ImGuiCol.CheckMark : ImGuiCol.Border), rounding);
 
         var flagPos = new Vector2(pos.X + pad.X, pos.Y + (size.Y - flagSize.Y) / 2);
         drawFlag(dl, flagPos, flagSize);
         dl.AddRect(flagPos, flagPos + flagSize, Rgba(0, 0, 0, 140));
         dl.AddText(new Vector2(flagPos.X + flagSize.X + 5, pos.Y + (size.Y - textSize.Y) / 2),
-            selected ? Rgba(255, 255, 255) : Rgba(30, 22, 12), label);
+            ImGui.GetColorU32(selected || hovered ? ImGuiCol.Text : ImGuiCol.TextDisabled), label);
 
         if (hovered)
             ImGui.SetTooltip(language == 1
