@@ -51,7 +51,8 @@ public partial class I16xaNeRadar
         "Metadata/Pet", "Metadata/Items", "Metadata/NPC/League", "Metadata/MiscellaneousObjects/Lights",
     ];
 
-    private readonly Dictionary<string, Vector2> _markerScreen = new();
+    /// <summary>Markers drawn this frame: where on the screen, and whose point.</summary>
+    private readonly List<(Vector2 Pos, string PointId)> _markerScreen = [];
     private MapProjection _lastProjection;
     private PointEditor _editor;
 
@@ -72,7 +73,7 @@ public partial class I16xaNeRadar
             .Select(x => (x.Path, x.Pos.Value));
 
     private IEnumerable<KeyValuePair<string, List<GameOffsets.Native.Vector2i>>> ZoneTiles() =>
-        _allTargetLocations.Where(x => !x.Key.StartsWith("Metadata/") || x.Key.EndsWith(".tdt"));
+        _zoneCells.Where(x => !x.Key.StartsWith("Metadata/") || x.Key.EndsWith(".tdt"));
 
     private static float MinDistance(IEnumerable<Vector2> positions, Vector2 grid) =>
         positions.Select(p => Vector2.Distance(p, grid)).DefaultIfEmpty(float.MaxValue).Min();
@@ -220,9 +221,9 @@ public partial class I16xaNeRadar
         }
 
         var hovered = _markerScreen
-            .Where(x => Vector2.Distance(x.Value, mouse) <= HoverRadius)
-            .OrderBy(x => Vector2.Distance(x.Value, mouse))
-            .Select(x => FindPoint(x.Key))
+            .Where(x => Vector2.Distance(x.Pos, mouse) <= HoverRadius)
+            .OrderBy(x => Vector2.Distance(x.Pos, mouse))
+            .Select(x => FindPoint(x.PointId))
             .FirstOrDefault(x => x != null);
         if (hovered != null)
         {
@@ -252,7 +253,7 @@ public partial class I16xaNeRadar
 
     private void OpenEditor(CustomPoint point, Vector2? windowPos = null)
     {
-        var located = _clusteredTargetLocations.GetValueOrDefault(point.Id)?.Locations;
+        var located = _pointLocations.GetValueOrDefault(point.Id)?.Locations;
         var found = point.IsBound ? BindingCells(point.Bind, point.Key).Count : 1;
         var positions = located ?? (point.IsBound ? [] : [new Vector2(point.X, point.Y)]);
         var current = new Binding(point.IsBound ? point.Bind : BindKind.Coordinates, point.IsBound ? point.Key : null,

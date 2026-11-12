@@ -1,8 +1,8 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using ExileCore.PoEMemory.Components;
-using GameOffsets.Native;
 using ImGuiNET;
 using SharpDX;
 using Vector2 = System.Numerics.Vector2;
@@ -13,6 +13,12 @@ namespace I16xaNeRadar;
 public partial class I16xaNeRadar
 {
     private static readonly Color Shadow = new Color(0, 0, 0, 255);
+
+    private Canvas _overlayCanvas;
+    private Canvas _canvasOverride;
+
+    /// <summary>Where markers, labels, paths and the legend draw: the HUD, or the menu preview while it draws.</summary>
+    private Canvas Canvas => _canvasOverride ?? (_overlayCanvas ??= new GraphicsCanvas(Graphics));
     private readonly List<(Vector2 Pos, Color Color, int Distance)> _offscreen = [];
 
     #region Map contour
@@ -33,41 +39,49 @@ public partial class I16xaNeRadar
         var q2 = p.ToScreen(new Vector2(w, h), false);
         var q3 = p.ToScreen(new Vector2(0, h), false);
 
-        void Layer(string texture, Color tint, Vector2 offset = default)
+        DrawOutlineLayers(alpha, (texture, tint, offset) =>
         {
             if (tint.A == 0 || !Graphics.HasImage(texture)) return;
             Graphics.DrawQuad(Graphics.GetTextureId(texture), q0 + offset, q1 + offset, q2 + offset, q3 + offset, tint);
-        }
+        });
+    }
 
+    /// <summary>
+    /// The texture layers of the chosen outline style with their tints, bottom first. Shared by the map and the menu preview,
+    /// which draw the textures each in their own way.
+    /// </summary>
+    private void DrawOutlineLayers(float alpha, Action<string, Color, Vector2> layer)
+    {
+        var o = Settings.Outline;
         var edge = o.EdgeColor.Value;
         var fill = o.FillColor.Value;
         var glow = o.GlowColor.Value.WithAlpha(o.GlowIntensity.Value);
         switch (Styles.Get<OutlineStyle>(o.Type, Styles.OutlineNames))
         {
             case OutlineStyle.Glow:
-                Layer(FillTexture, fill.WithAlpha(alpha));
-                Layer(GlowTexture, glow.WithAlpha(alpha));
-                Layer(EdgeTexture, edge.WithAlpha(alpha));
+                layer(FillTexture, fill.WithAlpha(alpha), default);
+                layer(GlowTexture, glow.WithAlpha(alpha), default);
+                layer(EdgeTexture, edge.WithAlpha(alpha), default);
                 break;
             case OutlineStyle.Line:
-                Layer(EdgeTexture, edge.WithAlpha(alpha));
+                layer(EdgeTexture, edge.WithAlpha(alpha), default);
                 break;
             case OutlineStyle.Double:
             case OutlineStyle.Dashed:
-                Layer(FillTexture, fill.WithAlpha(0.7f * alpha));
-                Layer(EdgeTexture, edge.WithAlpha(alpha));
+                layer(FillTexture, fill.WithAlpha(0.7f * alpha), default);
+                layer(EdgeTexture, edge.WithAlpha(alpha), default);
                 break;
             case OutlineStyle.Embossed:
                 // dark drop shadow below-right and a light rim above-left, like carved stone
-                Layer(FillTexture, fill.WithAlpha(alpha));
-                Layer(EdgeTexture, Shadow.WithAlpha(0.75f * alpha), new Vector2(1.5f, 1.5f));
-                Layer(EdgeTexture, edge.Brighten(0.4f).WithAlpha(0.45f * alpha), new Vector2(-1f, -1f));
-                Layer(EdgeTexture, edge.WithAlpha(alpha));
+                layer(FillTexture, fill.WithAlpha(alpha), default);
+                layer(EdgeTexture, Shadow.WithAlpha(0.75f * alpha), new Vector2(1.5f, 1.5f));
+                layer(EdgeTexture, edge.Brighten(0.4f).WithAlpha(0.45f * alpha), new Vector2(-1f, -1f));
+                layer(EdgeTexture, edge.WithAlpha(alpha), default);
                 break;
             case OutlineStyle.Silhouette:
-                Layer(FillTexture, fill.WithAlpha(3f * alpha));
-                Layer(GlowTexture, glow.WithAlpha(0.5f * alpha));
-                Layer(EdgeTexture, edge.WithAlpha(0.45f * alpha));
+                layer(FillTexture, fill.WithAlpha(3f * alpha), default);
+                layer(GlowTexture, glow.WithAlpha(0.5f * alpha), default);
+                layer(EdgeTexture, edge.WithAlpha(0.45f * alpha), default);
                 break;
         }
     }
@@ -97,7 +111,7 @@ public partial class I16xaNeRadar
             pts[i] = p.ToScreen(center + new Vector2(MathF.Cos(a), MathF.Sin(a)) * radius);
         }
 
-        Graphics.DrawPolyLine(pts, color, thickness, ImDrawFlags.Closed);
+        Canvas.DrawPolyLine(pts, color, thickness, ImDrawFlags.Closed);
     }
 
     #endregion
@@ -119,7 +133,7 @@ public partial class I16xaNeRadar
     /// </list>
     /// </summary>
     private static List<PathPoint> SamplePath(PathGeometry geometry, Vector2 playerGrid, float spacing, int window,
-        float maxFromPlayer, float reveal, ref Dictionary<int, Vector2> display, float follow)
+        float maxFromPlayer, float reveal, PathDisplay display, float follow)
     {
         var path = geometry.Path;
         var n = path.Count;
@@ -150,7 +164,9 @@ public partial class I16xaNeRadar
         var playerD = suffix[0] + Vector2.Distance(playerGrid, new Vector2(path[0].X, path[0].Y));
         var lowD = MathF.Max(0, MathF.Max(playerD - maxFromPlayer, playerD * (1 - Anim.Clamp01(reveal))));
         var result = new List<PathPoint>((int)(playerD / spacing) + 3) { new(playerGrid, playerD) };
-        var next = new Dictionary<int, Vector2>(display.Count + 4);
+        var shownBefore = display.Shown;
+        var next = display.Spare;
+        next.Clear();
 
         var mStart = (int)MathF.Floor((playerD - 0.01f) / spacing);
         var mEnd = (int)MathF.Ceiling(lowD / spacing - 0.0001f);
@@ -158,7 +174,7 @@ public partial class I16xaNeRadar
         {
             var d = m * spacing;
             var target = At(d);
-            var pos = m != 0 && display.TryGetValue(m, out var shown) ? shown + (target - shown) * follow : target;
+            var pos = m != 0 && shownBefore.TryGetValue(m, out var shown) ? shown + (target - shown) * follow : target;
             next[m] = pos;
             result.Add(new PathPoint(pos, d));
         }
@@ -166,7 +182,8 @@ public partial class I16xaNeRadar
         if (lowD > 0 && mEnd * spacing > lowD + 0.01f)
             result.Add(new PathPoint(At(lowD), lowD));
 
-        display = next;
+        display.Spare = shownBefore;
+        display.Shown = next;
         return result;
     }
 
@@ -256,7 +273,7 @@ public partial class I16xaNeRadar
     private readonly record struct PathLook(
         PathLineStyle Line, PathFlowStyle Flow, float Thickness, float Opacity, bool Underlay, float FlowSpacing, float DashPeriod);
 
-    /// <param name="fade">opacity multiplier by distance-to-target, null for none</param>
+    /// <summary>One path in the chosen line and animation style. <paramref name="fade"/> multiplies the opacity by the distance left to the point; null for none.</summary>
     private void DrawStyledPath(List<PathPoint> samples, Vector2[] screen, Color color, PathLook look, Func<float, float> fade)
     {
         float F(float d) => look.Opacity * (fade?.Invoke(d) ?? 1f);
@@ -282,16 +299,16 @@ public partial class I16xaNeRadar
                 ForEachDash(samples, screen, look.DashPeriod, 0.55f, (a, b, d) =>
                 {
                     if (!_rect.Contains(a.X, a.Y) && !_rect.Contains(b.X, b.Y)) return;
-                    if (look.Underlay) Graphics.DrawLine(a, b, t + 2.5f, Shadow.WithAlpha(0.5f * F(d)));
-                    Graphics.DrawLine(a, b, t, color.WithAlpha(F(d)));
+                    if (look.Underlay) Canvas.DrawLine(a, b, t + 2.5f, Shadow.WithAlpha(0.5f * F(d)));
+                    Canvas.DrawLine(a, b, t, color.WithAlpha(F(d)));
                 });
                 break;
             case PathLineStyle.Dotted:
                 ForEachLatticePoint(samples, screen, look.DashPeriod * 0.6f, 0, (pos, _, d) =>
                 {
                     var r = MathF.Max(1.5f, t * 0.7f);
-                    if (look.Underlay) Graphics.DrawCircleFilled(pos, r + 1.2f, Shadow.WithAlpha(0.5f * F(d)), 10);
-                    Graphics.DrawCircleFilled(pos, r, color.WithAlpha(F(d)), 10);
+                    if (look.Underlay) Canvas.DrawCircleFilled(pos, r + 1.2f, Shadow.WithAlpha(0.5f * F(d)), 10);
+                    Canvas.DrawCircleFilled(pos, r, color.WithAlpha(F(d)), 10);
                 });
                 break;
         }
@@ -309,29 +326,29 @@ public partial class I16xaNeRadar
             switch (look.Flow)
             {
                 case PathFlowStyle.Dots:
-                    Graphics.DrawCircleFilled(pos, MathF.Max(1.5f, t * 0.7f), bright.WithAlpha(0.9f * a), 10);
+                    Canvas.DrawCircleFilled(pos, MathF.Max(1.5f, t * 0.7f), bright.WithAlpha(0.9f * a), 10);
                     break;
                 case PathFlowStyle.Chevrons:
                 {
                     var tip = pos + dir * size * 0.6f;
                     var back = pos - dir * size * 0.6f;
-                    Graphics.DrawLine(back + perp * size * 0.8f, tip, t * 0.6f + 1, bright.WithAlpha(0.9f * a));
-                    Graphics.DrawLine(back - perp * size * 0.8f, tip, t * 0.6f + 1, bright.WithAlpha(0.9f * a));
+                    Canvas.DrawLine(back + perp * size * 0.8f, tip, t * 0.6f + 1, bright.WithAlpha(0.9f * a));
+                    Canvas.DrawLine(back - perp * size * 0.8f, tip, t * 0.6f + 1, bright.WithAlpha(0.9f * a));
                     break;
                 }
                 case PathFlowStyle.Arrows:
                 {
                     Vector2[] Tri(float s) => [pos + dir * s, pos - dir * s * 0.5f + perp * s * 0.65f, pos - dir * s * 0.5f - perp * s * 0.65f];
-                    Graphics.DrawConvexPolyFilled(Tri(size + 1.5f), Shadow.WithAlpha(0.7f * a));
-                    Graphics.DrawConvexPolyFilled(Tri(size), bright.WithAlpha(a));
+                    Canvas.DrawConvexPolyFilled(Tri(size + 1.5f), Shadow.WithAlpha(0.7f * a));
+                    Canvas.DrawConvexPolyFilled(Tri(size), bright.WithAlpha(a));
                     break;
                 }
                 case PathFlowStyle.Pulse:
                 {
                     // comet: transparent tail fading into a bright head
                     var tail = pos - dir * size * 3.5f;
-                    Graphics.DrawLine(tail, pos, t * 1.4f + 1, bright.WithAlpha(0), bright.WithAlpha(0.95f * a));
-                    Graphics.DrawCircleFilled(pos, t * 0.7f + 1, bright.Brighten(0.3f).WithAlpha(a), 10);
+                    Canvas.DrawLine(tail, pos, t * 1.4f + 1, bright.WithAlpha(0), bright.WithAlpha(0.95f * a));
+                    Canvas.DrawCircleFilled(pos, t * 0.7f + 1, bright.Brighten(0.3f).WithAlpha(a), 10);
                     break;
                 }
             }
@@ -348,7 +365,7 @@ public partial class I16xaNeRadar
     {
         if (fade == null)
         {
-            Graphics.DrawPolyLine(pts, color.WithAlpha(look.Opacity), width);
+            Canvas.DrawPolyLine(pts, color.WithAlpha(look.Opacity), width);
             return;
         }
 
@@ -356,7 +373,7 @@ public partial class I16xaNeRadar
         var run = new List<Vector2>();
         void Flush()
         {
-            if (run.Count > 1) Graphics.DrawPolyLine(run.ToArray(), color.WithAlpha(look.Opacity), width);
+            if (run.Count > 1) Canvas.DrawPolyLine(run.ToArray(), color.WithAlpha(look.Opacity), width);
             run.Clear();
         }
 
@@ -376,7 +393,7 @@ public partial class I16xaNeRadar
             Flush();
             if (fa <= 0.001f && fb <= 0.001f) continue;
             if (!_rect.Contains(a.X, a.Y) && !_rect.Contains(b.X, b.Y)) continue;
-            Graphics.DrawLine(a, b, width, color.WithAlpha(look.Opacity * fa), color.WithAlpha(look.Opacity * fb));
+            Canvas.DrawLine(a, b, width, color.WithAlpha(look.Opacity * fa), color.WithAlpha(look.Opacity * fb));
         }
 
         Flush();
@@ -420,14 +437,14 @@ public partial class I16xaNeRadar
             s.Thickness.Value, s.Opacity.Value * _mapFade, s.DarkUnderlay.Value, s.FlowSpacing.Value, 7f);
         var follow = PathFollowFactor();
 
-        foreach (var route in _routes.Values)
+        foreach (var (_, route) in _routes)
         {
             var path = route.Path;
             if (path is not { Count: > 1 }) continue;
 
             var reveal = Settings.Animation.PathDrawIn ? Anim.EaseOutCubic((Anim.Now - route.CreatedAt) / 0.9f) : 1f;
             var samples = RoundCorners(SamplePath(PathGeometry.For(route, path), p.PlayerGrid, s.Smoothing.Value, s.Smoothing.Value, float.MaxValue, reveal,
-                ref route.MapDisplay, follow), s.Rounding.Value);
+                route.MapDisplay, follow), s.Rounding.Value);
             var screen = new Vector2[samples.Count];
             for (var i = 0; i < samples.Count; i++) screen[i] = p.ToScreen(samples[i].Grid);
 
@@ -458,13 +475,13 @@ public partial class I16xaNeRadar
             s.Thickness.Value, 0.7f, true, s.FlowSpacing.Value, 3.5f);
         var follow = PathFollowFactor();
 
-        foreach (var route in _routes.Values)
+        foreach (var (_, route) in _routes)
         {
             var path = route.Path;
             if (path is not { Count: > 1 }) continue;
 
             var samples = RoundCorners(SamplePath(PathGeometry.For(route, path), playerGrid, s.Smoothing.Value, s.Smoothing.Value, s.MaxLength.Value, 1f,
-                ref route.WorldDisplay, follow), s.Rounding.Value);
+                route.WorldDisplay, follow), s.Rounding.Value);
             if (samples.Count < 2) continue;
             var screen = new Vector2[samples.Count];
             screen[0] = camera.WorldToScreen(render.PosNum with { Z = render.UnclampedHeight });
@@ -493,8 +510,9 @@ public partial class I16xaNeRadar
 
     #region Markers
 
-    private readonly HashSet<Vector2> _hadRoute = [];
-    private readonly Dictionary<Vector2, (float At, Color Color)> _vanishing = new();
+    // touched by the render thread and by zone / object events, hence concurrent
+    private readonly ConcurrentDictionary<Vector2, byte> _hadRoute = new();
+    private readonly ConcurrentDictionary<Vector2, (float At, Color Color)> _vanishing = new();
 
     private sealed class MarkerItem
     {
@@ -503,14 +521,24 @@ public partial class I16xaNeRadar
         public float Pop, Phase, NearBurst, Lift;
         public bool Near;
         public string Label;
+        public string PointId;
         public int Distance;
     }
 
+    // render thread only; a zone change asks for a reset through _resetMarkerLayout
     private readonly Dictionary<Vector2, Vector2> _markerOffsets = new();
     private readonly Dictionary<Vector2, float> _labelLifts = new();
+    private volatile bool _resetMarkerLayout;
 
     private void DrawMarkers(MapProjection p, bool collectOffscreen)
     {
+        if (_resetMarkerLayout)
+        {
+            _resetMarkerLayout = false;
+            _markerOffsets.Clear();
+            _labelLifts.Clear();
+        }
+
         var s = Settings.Markers;
         if (!s.Enable) return;
 
@@ -518,11 +546,11 @@ public partial class I16xaNeRadar
         var inner = _rect;
         inner.Inflate(-30, -30);
         var items = new List<MarkerItem>();
-        foreach (var target in _clusteredTargetLocations.Values)
+        // enumerated directly: .Values would copy the whole dictionary every frame
+        foreach (var (_, target) in _pointLocations)
         {
             var point = target.Point;
             if (!point.Enabled) continue;
-            var key = point.Id;
             var label = point.Name;
             var color = point.Color;
             foreach (var location in target.Locations)
@@ -532,8 +560,8 @@ public partial class I16xaNeRadar
                 var phase = (location.X * 0.013f + location.Y * 0.007f) % 1f;
 
                 // a route that disappears means the target is done (e.g. the chest was opened)
-                if (route != null) _hadRoute.Add(location);
-                else if (_hadRoute.Remove(location)) _vanishing[location] = (Anim.Now, color);
+                if (route != null) _hadRoute.TryAdd(location, 0);
+                else if (_hadRoute.TryRemove(location, out _)) _vanishing[location] = (Anim.Now, color);
                 if (_vanishing.TryGetValue(location, out var vanish))
                 {
                     if (anim.VanishBurst) DrawVanishBurst(pos, vanish.Color, (Anim.Now - vanish.At) / 0.8f, phase);
@@ -558,11 +586,10 @@ public partial class I16xaNeRadar
                     continue;
                 }
 
-                _markerScreen[key] = pos;
                 items.Add(new MarkerItem
                 {
                     Location = location, Anchor = pos, Pos = pos, Color = color, Pop = pop, Phase = phase,
-                    Near = near, NearBurst = nearBurst, Label = label, Distance = route?.Path?.Count ?? -1,
+                    Near = near, NearBurst = nearBurst, Label = label, PointId = point.Id, Distance = route?.Path?.Count ?? -1,
                 });
             }
         }
@@ -571,11 +598,14 @@ public partial class I16xaNeRadar
 
         foreach (var item in items)
         {
+            // where the marker really is on the screen, after overlapping ones were moved apart: the hotkey looks here
+            _markerScreen.Add((item.Pos, item.PointId));
+
             if (Vector2.Distance(item.Anchor, item.Pos) > 3)
             {
                 // the marker was pushed aside: a thin leader shows where it really is
-                Graphics.DrawLine(item.Anchor, item.Pos, 1.2f, item.Color.WithAlpha(0.55f * _mapFade));
-                Graphics.DrawCircleFilled(item.Anchor, 2.5f, item.Color.WithAlpha(0.8f * _mapFade), 8);
+                Canvas.DrawLine(item.Anchor, item.Pos, 1.2f, item.Color.WithAlpha(0.55f * _mapFade));
+                Canvas.DrawCircleFilled(item.Anchor, 2.5f, item.Color.WithAlpha(0.8f * _mapFade), 8);
             }
 
             var pos = item.Pos;
@@ -658,16 +688,16 @@ public partial class I16xaNeRadar
     {
         if (string.IsNullOrEmpty(text)) return Vector2.Zero;
         var m = Settings.Markers;
-        var textSize = Graphics.MeasureText(text);
+        var textSize = Canvas.MeasureText(text);
         var distText = m.ShowDistanceInLabel && distance > 0 ? distance.ToString() : null;
-        var distW = distText != null ? Graphics.MeasureText(distText).X : 0;
+        var distW = distText != null ? Canvas.MeasureText(distText).X : 0;
         return Styles.Get<BadgeStyle>(m.Badge, Styles.BadgeNames) switch
         {
             BadgeStyle.Plate => new Vector2(textSize.X + (distText != null ? distW + 8 : 0) + 14, textSize.Y + 6),
             BadgeStyle.Scroll => new Vector2(textSize.X + (distText != null ? distW + 10 : 0) + 36, textSize.Y + 10),
             BadgeStyle.Pill => new Vector2(textSize.X + 26 + (distText != null ? distW + 14 : 0), textSize.Y + 6),
             BadgeStyle.Tag => new Vector2((distText != null ? distW + 12 : textSize.Y + 6) + textSize.X + 14, textSize.Y + 6),
-            _ => Graphics.MeasureText(distText != null ? $"{text}  {distText}" : text),
+            _ => Canvas.MeasureText(distText != null ? $"{text}  {distText}" : text),
         } + new Vector2(4, 2);
     }
     private void DrawMarker(Vector2 pos, Color color, float scale, float phase, float alpha, float angle, bool near, float nearBurst)
@@ -679,8 +709,8 @@ public partial class I16xaNeRadar
         {
             // one-off flash when the player comes close
             var e = Anim.EaseOutCubic(nearBurst);
-            Graphics.DrawCircle(pos, size * (1.5f + e * 7f), color.Brighten(0.3f).WithAlpha((1 - nearBurst) * alpha), 2f, 48);
-            Graphics.DrawCircleFilled(pos, size * 2.5f * (1 - e), color.WithAlpha(0.25f * (1 - nearBurst) * alpha), 24);
+            Canvas.DrawCircle(pos, size * (1.5f + e * 7f), color.Brighten(0.3f).WithAlpha((1 - nearBurst) * alpha), 2f, 48);
+            Canvas.DrawCircleFilled(pos, size * 2.5f * (1 - e), color.WithAlpha(0.25f * (1 - nearBurst) * alpha), 24);
         }
 
         if (Settings.Animation.PulsingMarkers)
@@ -688,17 +718,17 @@ public partial class I16xaNeRadar
             var period = near ? 1.1f : 2.6f;
             var ph = (Anim.Now / period + phase) % 1f;
             var fade = (1 - ph) * (1 - ph);
-            Graphics.DrawCircle(pos, size * (1.4f + ph * 2.2f), color.WithAlpha(fade * (near ? 0.8f : 0.5f) * alpha), 1.2f, 40);
+            Canvas.DrawCircle(pos, size * (1.4f + ph * 2.2f), color.WithAlpha(fade * (near ? 0.8f : 0.5f) * alpha), 1.2f, 40);
         }
 
-        Graphics.DrawCircleFilled(pos, size * 1.8f, color.WithAlpha((near ? 0.18f : 0.1f) * alpha), 24);
+        Canvas.DrawCircleFilled(pos, size * 1.8f, color.WithAlpha((near ? 0.18f : 0.1f) * alpha), 24);
 
         // dark rim, a darker frame of the target's own colour, then the gem
-        Graphics.DrawConvexPolyFilled(Diamond(pos, size + 2.5f, angle), Shadow.WithAlpha(0.85f * alpha));
-        Graphics.DrawConvexPolyFilled(Diamond(pos, size + 1f, angle), color.Darken(0.45f).WithAlpha(alpha));
-        Graphics.DrawConvexPolyFilled(Diamond(pos, size, angle), color.WithAlpha(alpha));
+        Canvas.DrawConvexPolyFilled(Diamond(pos, size + 2.5f, angle), Shadow.WithAlpha(0.85f * alpha));
+        Canvas.DrawConvexPolyFilled(Diamond(pos, size + 1f, angle), color.Darken(0.45f).WithAlpha(alpha));
+        Canvas.DrawConvexPolyFilled(Diamond(pos, size, angle), color.WithAlpha(alpha));
         var shine = angle == 0 ? new Vector2(0, -size * 0.25f) : Vector2.Zero;
-        Graphics.DrawConvexPolyFilled(Diamond(pos + shine, size * 0.35f, angle), color.Brighten(0.35f).WithAlpha(alpha));
+        Canvas.DrawConvexPolyFilled(Diamond(pos + shine, size * 0.35f, angle), color.Brighten(0.35f).WithAlpha(alpha));
     }
 
     /// <summary>Ring, flash and gem shards flying apart when a target is done.</summary>
@@ -708,15 +738,15 @@ public partial class I16xaNeRadar
         var e = Anim.EaseOutCubic(t);
         var size = Settings.Markers.Size.Value;
         var fade = (1 - t) * _mapFade;
-        Graphics.DrawCircle(pos, size * (1.2f + e * 5f), color.Brighten(0.3f).WithAlpha(fade), 2f, 48);
-        Graphics.DrawCircleFilled(pos, size * 1.6f * (1 - e), color.Brighten(0.5f).WithAlpha(fade), 20);
+        Canvas.DrawCircle(pos, size * (1.2f + e * 5f), color.Brighten(0.3f).WithAlpha(fade), 2f, 48);
+        Canvas.DrawCircleFilled(pos, size * 1.6f * (1 - e), color.Brighten(0.5f).WithAlpha(fade), 20);
         const int shards = 6;
         for (var k = 0; k < shards; k++)
         {
             var a = (k / (float)shards + phase) * MathF.Tau;
             var dir = new Vector2(MathF.Cos(a), MathF.Sin(a));
             var shardPos = pos + dir * size * (1 + e * 4.5f);
-            Graphics.DrawConvexPolyFilled(Diamond(shardPos, size * 0.45f * (1 - t * 0.6f), a + t * 4f), color.WithAlpha(fade));
+            Canvas.DrawConvexPolyFilled(Diamond(shardPos, size * 0.45f * (1 - t * 0.6f), a + t * 4f), color.WithAlpha(fade));
         }
     }
 
@@ -735,15 +765,15 @@ public partial class I16xaNeRadar
     }
     private void DrawPanel(Vector2 p1, Vector2 p2, float alpha)
     {
-        Graphics.DrawBox(p1, p2, Settings.Markers.LabelBackground.Value.WithAlpha(alpha), 2f);
-        Graphics.DrawFrame(p1, p2, Settings.Markers.FrameColor.Value.WithAlpha(alpha), 1);
+        Canvas.DrawBox(p1, p2, Settings.Markers.LabelBackground.Value.WithAlpha(alpha), 2f);
+        Canvas.DrawFrame(p1, p2, Settings.Markers.FrameColor.Value.WithAlpha(alpha), 1);
     }
 
     private void DrawOutlinedText(string text, Vector2 pos, Color color, float alpha)
     {
         var shadow = Shadow.WithAlpha(0.85f * alpha);
-        foreach (var o in OutlineOffsets) Graphics.DrawText(text, pos + o, shadow);
-        Graphics.DrawText(text, pos, color.WithAlpha(alpha));
+        foreach (var o in OutlineOffsets) Canvas.DrawText(text, pos + o, shadow);
+        Canvas.DrawText(text, pos, color.WithAlpha(alpha));
     }
 
     private static readonly Vector2[] OutlineOffsets = [new(-1, 0), new(1, 0), new(0, -1), new(0, 1), new(-1, -1), new(1, 1), new(-1, 1), new(1, -1)];
@@ -757,11 +787,11 @@ public partial class I16xaNeRadar
         if (alpha <= 0.01f) return;
 
         var distText = m.ShowDistanceInLabel && distance > 0 ? distance.ToString() : null;
-        var textSize = Graphics.MeasureText(text);
-        var distSize = distText != null ? Graphics.MeasureText(distText) : Vector2.Zero;
+        var textSize = Canvas.MeasureText(text);
+        var distSize = distText != null ? Canvas.MeasureText(distText) : Vector2.Zero;
         var bottom = anchor.Y - m.Size * 1.6f - 7 + (1 - alpha) * 6 - lift;
         if (lift > 2)
-            Graphics.DrawLine(new Vector2(anchor.X, bottom + 2), new Vector2(anchor.X, anchor.Y - m.Size * 1.4f), 1f, accent.WithAlpha(0.5f * alpha));
+            Canvas.DrawLine(new Vector2(anchor.X, bottom + 2), new Vector2(anchor.X, anchor.Y - m.Size * 1.4f), 1f, accent.WithAlpha(0.5f * alpha));
         var bg = m.LabelBackground.Value.WithAlpha(alpha);
         var frame = m.FrameColor.Value.WithAlpha(alpha);
         var textColor = m.LabelTextColor.Value;
@@ -776,10 +806,10 @@ public partial class I16xaNeRadar
                 var p1 = new Vector2(anchor.X - w / 2 - pad.X, bottom - textSize.Y - pad.Y * 2);
                 var p2 = new Vector2(anchor.X + w / 2 + pad.X, bottom);
                 DrawPanel(p1, p2, alpha);
-                Graphics.DrawConvexPolyFilled([new Vector2(anchor.X - 4, bottom), new Vector2(anchor.X + 4, bottom), new Vector2(anchor.X, bottom + 4)], frame);
-                Graphics.DrawBox(new Vector2(p1.X + 3, p2.Y - 2), new Vector2(p2.X - 3, p2.Y - 1), accent.WithAlpha(0.7f * alpha));
-                Graphics.DrawText(text, p1 + pad, textColor.WithAlpha(alpha));
-                if (distText != null) Graphics.DrawText(distText, new Vector2(p2.X - pad.X - distSize.X, p1.Y + pad.Y), dim.WithAlpha(alpha));
+                Canvas.DrawConvexPolyFilled([new Vector2(anchor.X - 4, bottom), new Vector2(anchor.X + 4, bottom), new Vector2(anchor.X, bottom + 4)], frame);
+                Canvas.DrawBox(new Vector2(p1.X + 3, p2.Y - 2), new Vector2(p2.X - 3, p2.Y - 1), accent.WithAlpha(0.7f * alpha));
+                Canvas.DrawText(text, p1 + pad, textColor.WithAlpha(alpha));
+                if (distText != null) Canvas.DrawText(distText, new Vector2(p2.X - pad.X - distSize.X, p1.Y + pad.Y), dim.WithAlpha(alpha));
                 break;
             }
             case BadgeStyle.Scroll:
@@ -791,23 +821,23 @@ public partial class I16xaNeRadar
                 var p2 = new Vector2(anchor.X + w / 2, bottom);
                 var mid = anchor.X;
                 var edge = bg.WithAlpha(0.15f);
-                Graphics.DrawRectFilledMultiColor(p1, new Vector2(mid, p2.Y), edge, bg, bg, edge);
-                Graphics.DrawRectFilledMultiColor(new Vector2(mid, p1.Y), p2, bg, edge, edge, bg);
+                Canvas.DrawRectFilledMultiColor(p1, new Vector2(mid, p2.Y), edge, bg, bg, edge);
+                Canvas.DrawRectFilledMultiColor(new Vector2(mid, p1.Y), p2, bg, edge, edge, bg);
                 var line = accent.WithAlpha(0.85f * alpha);
                 var clear = accent.WithAlpha(0);
                 foreach (var y in new[] { p1.Y, p2.Y - 1 })
                 {
-                    Graphics.DrawRectFilledMultiColor(new Vector2(p1.X + 6, y), new Vector2(mid, y + 1), clear, line, line, clear);
-                    Graphics.DrawRectFilledMultiColor(new Vector2(mid, y), new Vector2(p2.X - 6, y + 1), line, clear, clear, line);
+                    Canvas.DrawRectFilledMultiColor(new Vector2(p1.X + 6, y), new Vector2(mid, y + 1), clear, line, line, clear);
+                    Canvas.DrawRectFilledMultiColor(new Vector2(mid, y), new Vector2(p2.X - 6, y + 1), line, clear, clear, line);
                 }
 
                 var cy = (p1.Y + p2.Y) / 2;
-                Graphics.DrawConvexPolyFilled(Diamond(new Vector2(p1.X + 9, cy), 2.6f), accent.WithAlpha(alpha));
-                Graphics.DrawConvexPolyFilled(Diamond(new Vector2(p2.X - 9, cy), 2.6f), accent.WithAlpha(alpha));
-                Graphics.DrawConvexPolyFilled(Diamond(new Vector2(mid, p2.Y + 2), 2.2f), accent.WithAlpha(alpha));
+                Canvas.DrawConvexPolyFilled(Diamond(new Vector2(p1.X + 9, cy), 2.6f), accent.WithAlpha(alpha));
+                Canvas.DrawConvexPolyFilled(Diamond(new Vector2(p2.X - 9, cy), 2.6f), accent.WithAlpha(alpha));
+                Canvas.DrawConvexPolyFilled(Diamond(new Vector2(mid, p2.Y + 2), 2.2f), accent.WithAlpha(alpha));
                 var textX = p1.X + 18;
-                Graphics.DrawText(text, new Vector2(textX, p1.Y + 4), accent.Brighten(0.5f).WithAlpha(alpha));
-                if (distText != null) Graphics.DrawText(distText, new Vector2(textX + textSize.X + 10, p1.Y + 4), dim.WithAlpha(alpha));
+                Canvas.DrawText(text, new Vector2(textX, p1.Y + 4), accent.Brighten(0.5f).WithAlpha(alpha));
+                if (distText != null) Canvas.DrawText(distText, new Vector2(textX + textSize.X + 10, p1.Y + 4), dim.WithAlpha(alpha));
                 break;
             }
             case BadgeStyle.Pill:
@@ -816,17 +846,17 @@ public partial class I16xaNeRadar
                 var w = textSize.X + 26 + (distText != null ? distSize.X + 14 : 0);
                 var p1 = new Vector2(anchor.X - w / 2, bottom - h);
                 var p2 = new Vector2(anchor.X + w / 2, bottom);
-                Graphics.DrawBox(p1, p2, accent.Darken(0.72f).WithAlpha(0.92f * alpha), h / 2);
-                Graphics.DrawFrame(p1, p2, accent.WithAlpha(0.9f * alpha), h / 2, 1, 0);
+                Canvas.DrawBox(p1, p2, accent.Darken(0.72f).WithAlpha(0.92f * alpha), h / 2);
+                Canvas.DrawFrame(p1, p2, accent.WithAlpha(0.9f * alpha), h / 2, 1, 0);
                 var dot = new Vector2(p1.X + h / 2 + 1, (p1.Y + p2.Y) / 2);
-                Graphics.DrawCircleFilled(dot, 5.5f, accent.WithAlpha(0.25f * alpha), 14);
-                Graphics.DrawCircleFilled(dot, 3f, accent.Brighten(0.3f).WithAlpha(alpha), 12);
-                Graphics.DrawText(text, new Vector2(p1.X + h / 2 + 9, p1.Y + 3), textColor.WithAlpha(alpha));
+                Canvas.DrawCircleFilled(dot, 5.5f, accent.WithAlpha(0.25f * alpha), 14);
+                Canvas.DrawCircleFilled(dot, 3f, accent.Brighten(0.3f).WithAlpha(alpha), 12);
+                Canvas.DrawText(text, new Vector2(p1.X + h / 2 + 9, p1.Y + 3), textColor.WithAlpha(alpha));
                 if (distText != null)
                 {
                     var d1 = new Vector2(p2.X - distSize.X - 14, p1.Y + 2);
-                    Graphics.DrawBox(d1, new Vector2(p2.X - 3, p2.Y - 2), accent.Darken(0.4f).WithAlpha(0.9f * alpha), (h - 4) / 2);
-                    Graphics.DrawText(distText, new Vector2(d1.X + 6, p1.Y + 3), textColor.WithAlpha(alpha));
+                    Canvas.DrawBox(d1, new Vector2(p2.X - 3, p2.Y - 2), accent.Darken(0.4f).WithAlpha(0.9f * alpha), (h - 4) / 2);
+                    Canvas.DrawText(distText, new Vector2(d1.X + 6, p1.Y + 3), textColor.WithAlpha(alpha));
                 }
 
                 break;
@@ -840,19 +870,19 @@ public partial class I16xaNeRadar
                 var p1 = new Vector2(anchor.X - w / 2, bottom - h);
                 var p2 = new Vector2(anchor.X + w / 2, bottom);
                 var split = p1.X + leftW;
-                Graphics.DrawBox(p1, new Vector2(split, p2.Y), accent.Darken(0.15f).WithAlpha(alpha), 3f);
-                Graphics.DrawBox(new Vector2(split - 3, p1.Y), p2, bg, 3f);
-                Graphics.DrawFrame(p1, p2, frame, 3f, 1, 0);
-                if (distText != null) Graphics.DrawText(distText, new Vector2(p1.X + 6, p1.Y + 3), new Color(20, 15, 10, 255).WithAlpha(alpha));
-                else Graphics.DrawConvexPolyFilled(Diamond(new Vector2(p1.X + leftW / 2, (p1.Y + p2.Y) / 2), 3.5f), new Color(20, 15, 10, 255).WithAlpha(alpha));
-                Graphics.DrawText(text, new Vector2(split + 7, p1.Y + 3), textColor.WithAlpha(alpha));
-                Graphics.DrawConvexPolyFilled([new Vector2(anchor.X - 4, bottom), new Vector2(anchor.X + 4, bottom), new Vector2(anchor.X, bottom + 4)], frame);
+                Canvas.DrawBox(p1, new Vector2(split, p2.Y), accent.Darken(0.15f).WithAlpha(alpha), 3f);
+                Canvas.DrawBox(new Vector2(split - 3, p1.Y), p2, bg, 3f);
+                Canvas.DrawFrame(p1, p2, frame, 3f, 1, 0);
+                if (distText != null) Canvas.DrawText(distText, new Vector2(p1.X + 6, p1.Y + 3), new Color(20, 15, 10, 255).WithAlpha(alpha));
+                else Canvas.DrawConvexPolyFilled(Diamond(new Vector2(p1.X + leftW / 2, (p1.Y + p2.Y) / 2), 3.5f), new Color(20, 15, 10, 255).WithAlpha(alpha));
+                Canvas.DrawText(text, new Vector2(split + 7, p1.Y + 3), textColor.WithAlpha(alpha));
+                Canvas.DrawConvexPolyFilled([new Vector2(anchor.X - 4, bottom), new Vector2(anchor.X + 4, bottom), new Vector2(anchor.X, bottom + 4)], frame);
                 break;
             }
             case BadgeStyle.Minimal:
             {
                 var full = distText != null ? $"{text}  {distText}" : text;
-                var size = Graphics.MeasureText(full);
+                var size = Canvas.MeasureText(full);
                 DrawOutlinedText(full, new Vector2(anchor.X - size.X / 2, bottom - size.Y), accent.Brighten(0.45f), alpha);
                 break;
             }
@@ -890,17 +920,17 @@ public partial class I16xaNeRadar
             var body = Arrow(0);
             foreach (var (poly, c) in new[] { (outline, Shadow.WithAlpha(0.8f * pulse)), (body, color.WithAlpha(pulse)) })
             {
-                Graphics.DrawConvexPolyFilled([poly[0], poly[1], poly[2]], c);
-                Graphics.DrawConvexPolyFilled([poly[0], poly[2], poly[3]], c);
+                Canvas.DrawConvexPolyFilled([poly[0], poly[1], poly[2]], c);
+                Canvas.DrawConvexPolyFilled([poly[0], poly[2], poly[3]], c);
             }
 
             if (distance > 0)
             {
                 var text = distance.ToString();
-                var size = Graphics.MeasureText(text);
+                var size = Canvas.MeasureText(text);
                 var textPos = at - dir * 26 - size / 2;
                 DrawPanel(textPos - new Vector2(4, 1), textPos + size + new Vector2(4, 1), 1f);
-                Graphics.DrawText(text, textPos, Settings.Markers.LabelTextColor.Value);
+                Canvas.DrawText(text, textPos, Settings.Markers.LabelTextColor.Value);
             }
         }
     }
@@ -914,7 +944,7 @@ public partial class I16xaNeRadar
         var s = Settings.Legend;
         if (!s.Enable || _routes.IsEmpty) return;
 
-        var entries = _routes.Values
+        var entries = _routes.Select(x => x.Value)
             .Where(r => r.Path != null)
             .GroupBy(r => r.Name)
             .Select(g => g.MinBy(r => r.Path.Count))
@@ -922,6 +952,13 @@ public partial class I16xaNeRadar
             .Take(s.MaxRows.Value)
             .ToList();
         if (entries.Count == 0) return;
+        DrawLegendPanel(entries, new Vector2(s.PositionX.Value, s.PositionY.Value), _dt);
+    }
+
+    /// <summary>The legend box at <paramref name="origin"/>; also used by the menu preview. Returns its size.</summary>
+    private Vector2 DrawLegendPanel(List<RouteState> entries, Vector2 origin, float dt)
+    {
+        var s = Settings.Legend;
 
         // distances roll smoothly instead of ticking every cell
         var animate = Settings.Animation.LegendAnimation.Value;
@@ -930,7 +967,7 @@ public partial class I16xaNeRadar
             var actual = route.Path.Count;
             route.ShownDistance = !animate || float.IsNaN(route.ShownDistance)
                 ? actual
-                : route.ShownDistance + (actual - route.ShownDistance) * (1 - MathF.Exp(-_dt * 6f));
+                : route.ShownDistance + (actual - route.ShownDistance) * (1 - MathF.Exp(-dt * 6f));
         }
 
         var style = Styles.Get<LegendStyle>(s.Type, Styles.LegendNames);
@@ -939,12 +976,11 @@ public partial class I16xaNeRadar
         // roomy rows: text, then (Progress) a bar, then air before the next entry
         var rowHeight = (compact ? 22f : progress ? 42f : 27f) * s.RowSpacing.Value;
         var pad = compact ? 8f : 12f;
-        var title = T("Цели", "Targets");
-        var origin = new Vector2(s.PositionX.Value, s.PositionY.Value);
-        var titleSize = Graphics.MeasureText(title);
+        var title = T("Точки", "Points");
+        var titleSize = Canvas.MeasureText(title);
         var titleHeight = compact ? 0 : titleSize.Y + 10;
-        var nameWidth = entries.Max(e => Graphics.MeasureText(e.Name).X);
-        var distWidth = s.ShowDistance ? entries.Max(e => Graphics.MeasureText(e.Path.Count.ToString()).X) + 14 : 0;
+        var nameWidth = entries.Max(e => Canvas.MeasureText(e.Name).X);
+        var distWidth = s.ShowDistance ? entries.Max(e => Canvas.MeasureText(e.Path.Count.ToString()).X) + 14 : 0;
         var width = MathF.Max(nameWidth + distWidth + 30, titleSize.X + 60) + pad * 2;
         var height = pad * 2 + titleHeight + entries.Count * rowHeight;
         var p2 = origin + new Vector2(width, height);
@@ -953,15 +989,15 @@ public partial class I16xaNeRadar
         switch (style)
         {
             case LegendStyle.Compact:
-                Graphics.DrawBox(origin, p2, Settings.Markers.LabelBackground.Value.WithAlpha(0.6f), 4f);
+                Canvas.DrawBox(origin, p2, Settings.Markers.LabelBackground.Value.WithAlpha(0.6f), 4f);
                 break;
             case LegendStyle.Scroll:
             {
                 DrawPanel(origin, p2, 1f);
                 var inner = Settings.Markers.FrameColor.Value.Darken(0.35f).WithAlpha(0.8f);
-                Graphics.DrawFrame(origin + new Vector2(3, 3), p2 - new Vector2(3, 3), inner, 1);
+                Canvas.DrawFrame(origin + new Vector2(3, 3), p2 - new Vector2(3, 3), inner, 1);
                 foreach (var corner in new[] { origin, new Vector2(p2.X, origin.Y), p2, new Vector2(origin.X, p2.Y) })
-                    Graphics.DrawConvexPolyFilled(Diamond(corner, 3f), PoeColors.Gold);
+                    Canvas.DrawConvexPolyFilled(Diamond(corner, 3f), PoeColors.Gold);
                 break;
             }
             default:
@@ -973,7 +1009,7 @@ public partial class I16xaNeRadar
         if (!compact)
         {
             var titlePos = origin + new Vector2((width - titleSize.X) / 2, pad - 2);
-            Graphics.DrawText(title, titlePos, PoeColors.PaleGold);
+            Canvas.DrawText(title, titlePos, PoeColors.PaleGold);
             var gold = PoeColors.Gold.WithAlpha(0.55f + 0.25f * Anim.Wave(5f));
             var clear = PoeColors.Gold.WithAlpha(0);
             var mid = origin.X + width / 2;
@@ -981,17 +1017,17 @@ public partial class I16xaNeRadar
             {
                 // ornaments flanking the title
                 var y = titlePos.Y + titleSize.Y / 2;
-                Graphics.DrawRectFilledMultiColor(new Vector2(origin.X + pad + 4, y), new Vector2(titlePos.X - 8, y + 1), clear, gold, gold, clear);
-                Graphics.DrawRectFilledMultiColor(new Vector2(titlePos.X + titleSize.X + 8, y), new Vector2(p2.X - pad - 4, y + 1), gold, clear, clear, gold);
-                Graphics.DrawConvexPolyFilled(Diamond(new Vector2(titlePos.X - 5, y + 0.5f), 2.2f), PoeColors.Gold);
-                Graphics.DrawConvexPolyFilled(Diamond(new Vector2(titlePos.X + titleSize.X + 5, y + 0.5f), 2.2f), PoeColors.Gold);
+                Canvas.DrawRectFilledMultiColor(new Vector2(origin.X + pad + 4, y), new Vector2(titlePos.X - 8, y + 1), clear, gold, gold, clear);
+                Canvas.DrawRectFilledMultiColor(new Vector2(titlePos.X + titleSize.X + 8, y), new Vector2(p2.X - pad - 4, y + 1), gold, clear, clear, gold);
+                Canvas.DrawConvexPolyFilled(Diamond(new Vector2(titlePos.X - 5, y + 0.5f), 2.2f), PoeColors.Gold);
+                Canvas.DrawConvexPolyFilled(Diamond(new Vector2(titlePos.X + titleSize.X + 5, y + 0.5f), 2.2f), PoeColors.Gold);
             }
             else
             {
                 var dividerY = origin.Y + pad + titleSize.Y + 2;
-                Graphics.DrawRectFilledMultiColor(new Vector2(origin.X + pad, dividerY), new Vector2(mid, dividerY + 1), clear, gold, gold, clear);
-                Graphics.DrawRectFilledMultiColor(new Vector2(mid, dividerY), new Vector2(p2.X - pad, dividerY + 1), gold, clear, clear, gold);
-                Graphics.DrawConvexPolyFilled(Diamond(new Vector2(mid, dividerY + 0.5f), 2.5f), PoeColors.Gold);
+                Canvas.DrawRectFilledMultiColor(new Vector2(origin.X + pad, dividerY), new Vector2(mid, dividerY + 1), clear, gold, gold, clear);
+                Canvas.DrawRectFilledMultiColor(new Vector2(mid, dividerY), new Vector2(p2.X - pad, dividerY + 1), gold, clear, clear, gold);
+                Canvas.DrawConvexPolyFilled(Diamond(new Vector2(mid, dividerY + 0.5f), 2.5f), PoeColors.Gold);
             }
         }
 
@@ -1006,29 +1042,29 @@ public partial class I16xaNeRadar
             var lineHeight = progress ? 22f : rowHeight;
 
             if (style == LegendStyle.Scroll && i % 2 == 1)
-                Graphics.DrawBox(new Vector2(origin.X + 5, y), new Vector2(p2.X - 5, y + rowHeight), new Color(255, 230, 180, 8));
+                Canvas.DrawBox(new Vector2(origin.X + 5, y), new Vector2(p2.X - 5, y + rowHeight), new Color(255, 230, 180, 8));
 
             if (animate && i == 0)
             {
                 // the closest target gets a softly glowing row
                 var glow = (0.08f + 0.07f * Anim.Wave(2.2f)) * appear;
-                Graphics.DrawRectFilledMultiColor(new Vector2(origin.X + 3, y), new Vector2(p2.X - 3, y + rowHeight - 2),
+                Canvas.DrawRectFilledMultiColor(new Vector2(origin.X + 3, y), new Vector2(p2.X - 3, y + rowHeight - 2),
                     color.WithAlpha(glow * 2), color.WithAlpha(0), color.WithAlpha(0), color.WithAlpha(glow * 2));
             }
 
             var icon = new Vector2(x + 6, y + lineHeight / 2 - 1);
             var iconAngle = animate && i == 0 ? MathF.Sin(Anim.Now * 2f) * 0.25f : 0f;
             var iconSize = compact ? 3f : 3.8f;
-            Graphics.DrawConvexPolyFilled(Diamond(icon, iconSize + 1.2f, iconAngle), Shadow.WithAlpha(0.8f * appear));
-            Graphics.DrawConvexPolyFilled(Diamond(icon, iconSize, iconAngle), color.WithAlpha(appear));
-            var textY = y + (lineHeight - Graphics.MeasureText(route.Name).Y) / 2 - 1;
-            Graphics.DrawText(route.Name, new Vector2(x + 18, textY), Settings.Markers.LabelTextColor.Value.WithAlpha(appear));
+            Canvas.DrawConvexPolyFilled(Diamond(icon, iconSize + 1.2f, iconAngle), Shadow.WithAlpha(0.8f * appear));
+            Canvas.DrawConvexPolyFilled(Diamond(icon, iconSize, iconAngle), color.WithAlpha(appear));
+            var textY = y + (lineHeight - Canvas.MeasureText(route.Name).Y) / 2 - 1;
+            Canvas.DrawText(route.Name, new Vector2(x + 18, textY), Settings.Markers.LabelTextColor.Value.WithAlpha(appear));
 
             if (s.ShowDistance)
             {
                 var text = ((int)MathF.Round(route.ShownDistance)).ToString();
-                var tw = Graphics.MeasureText(text).X;
-                Graphics.DrawText(text, new Vector2(p2.X - pad - tw, textY), new Color(150, 135, 105, 255).WithAlpha(appear));
+                var tw = Canvas.MeasureText(text).X;
+                Canvas.DrawText(text, new Vector2(p2.X - pad - tw, textY), new Color(150, 135, 105, 255).WithAlpha(appear));
             }
 
             if (progress)
@@ -1037,13 +1073,15 @@ public partial class I16xaNeRadar
                 var closeness = maxShown <= 0 ? 1 : Math.Clamp(1 - route.ShownDistance / (maxShown * 1.15f), 0.06f, 1f);
                 var b1 = new Vector2(x + 18, y + lineHeight + 3);
                 var b2 = new Vector2(p2.X - pad, b1.Y + 5);
-                Graphics.DrawBox(b1, b2, new Color(0, 0, 0, 140), 2f);
+                Canvas.DrawBox(b1, b2, new Color(0, 0, 0, 140), 2f);
                 var fillEnd = b1.X + (b2.X - b1.X) * closeness * appear;
-                Graphics.DrawRectFilledMultiColor(b1, new Vector2(fillEnd, b2.Y),
+                Canvas.DrawRectFilledMultiColor(b1, new Vector2(fillEnd, b2.Y),
                     color.Darken(0.3f).WithAlpha(0.9f), color.WithAlpha(0.95f), color.WithAlpha(0.95f), color.Darken(0.3f).WithAlpha(0.9f));
-                Graphics.DrawBox(new Vector2(fillEnd - 1, b1.Y - 1), new Vector2(fillEnd + 1, b2.Y + 1), color.Brighten(0.5f).WithAlpha(appear));
+                Canvas.DrawBox(new Vector2(fillEnd - 1, b1.Y - 1), new Vector2(fillEnd + 1, b2.Y + 1), color.Brighten(0.5f).WithAlpha(appear));
             }
         }
+
+        return p2 - origin;
     }
 
     #endregion

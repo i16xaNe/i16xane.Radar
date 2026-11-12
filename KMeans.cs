@@ -4,6 +4,7 @@ using System.Linq;
 
 namespace I16xaNeRadar;
 
+/// <summary>Groups cells into a given number of clusters: one mark per group of tiles that belong together.</summary>
 public static class KMeans
 {
     public static int[] Cluster(Vector2d[] rawData, int numClusters)
@@ -127,4 +128,14 @@ public static class KMeans
     {
         return (v1 - v2).Length;
     }
+}
+
+/// <summary>A point with double precision, for the cluster means.</summary>
+public readonly record struct Vector2d(double X, double Y)
+{
+    public double Length => Math.Sqrt(X * X + Y * Y);
+
+    public static Vector2d operator -(Vector2d a, Vector2d b) => new(a.X - b.X, a.Y - b.Y);
+    public static Vector2d operator +(Vector2d a, Vector2d b) => new(a.X + b.X, a.Y + b.Y);
+    public static Vector2d operator /(Vector2d v, double d) => new(v.X / d, v.Y / d);
 }

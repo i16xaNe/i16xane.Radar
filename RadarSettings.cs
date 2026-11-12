@@ -1,10 +1,11 @@
 using ExileCore.Shared.Interfaces;
 using ExileCore.Shared.Nodes;
+using Newtonsoft.Json;
 using SharpDX;
 
 namespace I16xaNeRadar;
 
-// Plain data: labels, tooltips and layout live in i16xane.Radar.Menu.cs.
+// Plain data: captions, tooltips and layout live in RadarSettingsUi.cs.
 // Style choices are stored as indices into the name arrays in Styles.
 // Defaults are the author's tuned config.
 
@@ -104,10 +105,15 @@ public class LegendSettings
     public RangeNode<float> RowSpacing { get; set; } = new RangeNode<float>(1f, 0.8f, 2f);
 }
 
-public class TargetSettings
+/// <summary>How a zone is read: what points can be bound to and where paths may go.</summary>
+public class ScanSettings
 {
+    /// <summary>Paths go through doors and levers that can be opened.</summary>
     public ToggleNode ClearTriggerableBlockades { get; set; } = new ToggleNode(true);
-    public ToggleNode IncludeTilePathsAsTargets { get; set; } = new ToggleNode(true);
+
+    /// <summary>Points can be bound to tile .tdt paths, not only to tile names.</summary>
+    [JsonProperty("IncludeTilePathsAsTargets")]
+    public ToggleNode MatchTilePaths { get; set; } = new ToggleNode(true);
 }
 
 public class CustomPointSettings
@@ -124,7 +130,8 @@ public class CustomPointSettings
     public RangeNode<int> SearchRadius { get; set; } = new RangeNode<int>(30, 10, 150);
 }
 
-public class DebugSettings
+/// <summary>Where the radar draws and how it is aligned with the game map.</summary>
+public class DisplaySettings
 {
     public ToggleNode RenderInPeacefulZones { get; set; } = new ToggleNode(false);
     public ToggleNode IgnoreFullscreenPanels { get; set; } = new ToggleNode(false);
@@ -142,13 +149,21 @@ public class I16xaNeRadarSettings : ISettings
     /// <summary>0 = Русский, 1 = English.</summary>
     public int Language { get; set; }
 
+    /// <summary>Menu colours: true = from the current ExileApi theme, false = the built-in dark gold look.</summary>
+    public ToggleNode MenuFromTheme { get; set; } = new ToggleNode(true);
+
     public OutlineSettings Outline { get; set; } = new OutlineSettings();
     public MarkerSettings Markers { get; set; } = new MarkerSettings();
     public MapPathSettings MapPaths { get; set; } = new MapPathSettings();
     public WorldPathSettings WorldPaths { get; set; } = new WorldPathSettings();
     public LegendSettings Legend { get; set; } = new LegendSettings();
     public AnimationSettings Animation { get; set; } = new AnimationSettings();
-    public TargetSettings Targets { get; set; } = new TargetSettings();
     public CustomPointSettings CustomPoints { get; set; } = new CustomPointSettings();
-    public DebugSettings Debug { get; set; } = new DebugSettings();
+
+    // the two groups below keep the names they were first saved under, so existing settings are not lost
+    [JsonProperty("Targets")]
+    public ScanSettings Scan { get; set; } = new ScanSettings();
+
+    [JsonProperty("Debug")]
+    public DisplaySettings Display { get; set; } = new DisplaySettings();
 }

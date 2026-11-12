@@ -18,14 +18,14 @@ public class Room
 }
 
 /// <summary>Where a custom point was found in the current zone.</summary>
-public class TargetLocations
+public class PointLocations
 {
     public CustomPoint Point { get; init; }
     public Vector2[] Locations { get; init; }
 }
 
 /// <summary>
-/// A live route to one target location. Path is swapped atomically by the pathfinding task.
+/// A live route to one spot of a point. Path is swapped atomically by the pathfinding task.
 /// </summary>
 public class RouteState
 {
@@ -40,11 +40,21 @@ public class RouteState
 
     // render-thread state for smoothing and animations
     public PathGeometry Geometry;
-    public Dictionary<int, Vector2> MapDisplay = new();
-    public Dictionary<int, Vector2> WorldDisplay = new();
+    public readonly PathDisplay MapDisplay = new();
+    public readonly PathDisplay WorldDisplay = new();
     public float ShownDistance = float.NaN;
     public bool IsNear;
     public float NearAt = float.NegativeInfinity;
+}
+
+/// <summary>
+/// Where the points of a drawn path were last frame, by their number counted from the target; the line glides from there.
+/// Two dictionaries swapped every frame, so drawing a path does not allocate a new one each time.
+/// </summary>
+public sealed class PathDisplay
+{
+    public Dictionary<int, Vector2> Shown = new();
+    public Dictionary<int, Vector2> Spare = new();
 }
 
 /// <summary>Per-path lookup tables, rebuilt only when the pathfinder hands over a new path.</summary>
@@ -118,52 +128,12 @@ public enum BadgeStyle { Plate, Scroll, Pill, Tag, Minimal }
 
 public enum LegendStyle { Classic, Scroll, Compact, Progress }
 
-/// <summary>UI language; set from the settings at the start of every frame and menu draw.</summary>
-public static class Loc
-{
-    public static bool En;
-    public static string T(string ru, string en) => En ? en : ru;
-}
-
-/// <summary>Display names for the style drop-downs; the index matches the enum value.</summary>
-public static class Styles
-{
-    public static string[] OutlineNames => Loc.En
-        ? ["Glow", "Clean line", "Double line", "Dashed", "Embossed", "Silhouette"]
-        : ["Свечение", "Чистая линия", "Двойная линия", "Пунктир", "Рельеф", "Силуэт"];
-
-    public static string[] LineNames => Loc.En
-        ? ["Solid", "Dashed", "Dotted", "Double", "Glowing"]
-        : ["Сплошная", "Пунктир", "Точки", "Двойная", "Светящаяся"];
-
-    public static string[] FlowNames => Loc.En
-        ? ["None", "Running dots", "Chevrons", "Arrows", "Pulse"]
-        : ["Нет", "Бегущие точки", "Шевроны", "Стрелки", "Импульс"];
-
-    public static string[] BadgeNames => Loc.En
-        ? ["Plate", "Scroll", "Pill", "Tag", "Minimal"]
-        : ["Плашка", "Свиток", "Пилюля", "Ярлык", "Минимал"];
-
-    public static string[] LegendNames => Loc.En
-        ? ["Classic", "Scroll", "Compact", "Progress"]
-        : ["Классика", "Свиток", "Компакт", "Прогресс"];
-
-    /// <summary>Stored index → enum, tolerating out-of-range values from old or hand-edited configs.</summary>
-    public static T Get<T>(int index, string[] names) where T : struct, Enum =>
-        (T)(object)Math.Clamp(index, 0, names.Length - 1);
-}
-
 public static class Extensions
 {
     public static Vector2i Truncate(this Vector2 v) => new Vector2i((int)v.X, (int)v.Y);
 
-
-    public static Regex ToLikeRegex(this string pattern)
-    {
-        return new Regex("^" +
-                         Regex.Escape(pattern)
-                             .Replace(@"\*", ".*")
-                             .Replace(@"\?", ".")
-                         + "$", RegexOptions.IgnoreCase | RegexOptions.Singleline);
-    }
+    /// <summary>A mask with * (anything) and ? (one character) as a regex over the whole string, ignoring case.</summary>
+    public static Regex ToLikeRegex(this string pattern) =>
+        new("^" + Regex.Escape(pattern).Replace(@"\*", ".*").Replace(@"\?", ".") + "$",
+            RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.CultureInvariant);
 }

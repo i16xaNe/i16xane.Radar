@@ -40,7 +40,9 @@ public partial class I16xaNeRadar
         public int W, H;
         public byte[] Mask; // 1 = walkable, 2 = blocked
         public byte[] Dist; // 4-neighbour distance from walkable cell to the nearest wall, capped
-        public float[] InnerHalf; // half-res wide blur of the wall line, used for the fill gradient
+        public float[] LineHalf; // half-res wall line, the source of both blurs
+        public float[] WalkHalf; // half-res walkable area
+        public float[] InnerHalf; // wide blur of the wall line, used for the fill gradient
         public float GlowRadius = float.NaN;
         public float[] GlowHalf;
     }
@@ -84,7 +86,7 @@ public partial class I16xaNeRadar
             }
             catch (Exception ex)
             {
-                DebugWindow.LogError($"i16xane.Radar: failed to build map texture: {ex}");
+                DebugWindow.LogError($"i16xaNe.Radar: failed to build map texture: {ex}");
             }
             finally
             {
@@ -102,7 +104,7 @@ public partial class I16xaNeRadar
         {
             using (image)
             {
-                Graphics.LowLevel.AddOrUpdateTexture(name, image);
+                Graphics.AddOrUpdateImage(name, image);
             }
         }
 
@@ -113,7 +115,9 @@ public partial class I16xaNeRadar
         }
     }
 
-    private static (string, Image<Rgba32>)[] BuildOutlineTextures(OutlineCache cache, int[][] terrain, float[][] heights, Vector2i dims, OutlineParams p)
+    /// <summary>The three mask textures of a level. <paramref name="suffix"/> is appended to their names: the menu preview builds its own set.</summary>
+    private static (string, Image<Rgba32>)[] BuildOutlineTextures(OutlineCache cache, int[][] terrain, float[][] heights, Vector2i dims, OutlineParams p,
+        string suffix = "")
     {
         var w = dims.X;
         var h = dims.Y;
@@ -125,8 +129,10 @@ public partial class I16xaNeRadar
             cache.H = h;
             cache.Mask = BuildMask(terrain, heights, w, h, p.HeightAdjust);
             cache.Dist = BuildWallDistance(cache.Mask, w, h, 12);
-            var lineHalf = Downsample(WallLine(cache.Dist), w, h, out var hw, out var hh);
-            cache.InnerHalf = Blur(lineHalf, hw, hh, 3f, 2f);
+            // the stages below depend only on the level, so a change of style, thickness or glow reuses them
+            cache.LineHalf = Downsample(Array.ConvertAll(cache.Dist, d => d == 1 ? 1f : 0f), w, h, out var hw, out var hh);
+            cache.WalkHalf = Downsample(Array.ConvertAll(cache.Mask, m => m == 1 ? 1f : 0f), w, h, out _, out _);
+            cache.InnerHalf = Blur(cache.LineHalf, hw, hh, 3f, 2f);
             cache.GlowRadius = float.NaN;
         }
 
@@ -136,15 +142,14 @@ public partial class I16xaNeRadar
         {
             cache.GlowRadius = p.GlowRadius;
             cache.GlowHalf = p.GlowRadius > 0.05f
-                ? Blur(Downsample(WallLine(cache.Dist), w, h, out _, out _), hwF, hhF, MathF.Max(0.5f, p.GlowRadius / 2), 2f)
+                ? Blur(cache.LineHalf, hwF, hhF, MathF.Max(0.5f, p.GlowRadius / 2), 2f)
                 : new float[hwF * hhF];
         }
 
         var edge = BuildEdge(cache.Dist, w, h, p.Style, p.EdgeThickness);
         var edgeSoft = Blur(edge, w, h, 0.6f, 1f);
 
-        var mask = cache.Mask;
-        var walkHalf = Downsample(Array.ConvertAll(mask, m => m == 1 ? 1f : 0f), w, h, out _, out _);
+        var walkHalf = cache.WalkHalf;
         var inner = cache.InnerHalf;
         var fill = new float[walkHalf.Length];
         Parallel.For(0, hhF, y =>
@@ -159,9 +164,9 @@ public partial class I16xaNeRadar
 
         return
         [
-            (EdgeTexture, MakeMaskImage(edgeSoft, w, h, p.MaxDimension)),
-            (GlowTexture, MakeMaskImage(cache.GlowHalf, hwF, hhF, p.MaxDimension)),
-            (FillTexture, MakeMaskImage(fill, hwF, hhF, p.MaxDimension)),
+            (EdgeTexture + suffix, MakeMaskImage(edgeSoft, w, h, p.MaxDimension)),
+            (GlowTexture + suffix, MakeMaskImage(cache.GlowHalf, hwF, hhF, p.MaxDimension)),
+            (FillTexture + suffix, MakeMaskImage(fill, hwF, hhF, p.MaxDimension)),
         ];
     }
 
@@ -257,8 +262,6 @@ public partial class I16xaNeRadar
 
         return dist;
     }
-
-    private static float[] WallLine(byte[] dist) => Array.ConvertAll(dist, d => d == 1 ? 1f : 0f);
 
     private static float[] BuildEdge(byte[] dist, int w, int h, OutlineStyle style, int thickness)
     {

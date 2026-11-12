@@ -2,11 +2,9 @@ using System;
 using System.Collections.Concurrent;
 using System.Linq;
 using System.Threading;
-using System.Threading.Tasks;
 using ExileCore;
 using ExileCore.PoEMemory.Components;
 using ExileCore.PoEMemory.Elements;
-using ExileCore.PoEMemory.MemoryObjects;
 using ExileCore.Shared.Enums;
 using ExileCore.Shared.Helpers;
 using GameOffsets.Native;
@@ -34,7 +32,7 @@ public partial class I16xaNeRadar : BaseSettingsPlugin<I16xaNeRadarSettings>
 
     public override bool Initialise()
     {
-        Name = "i16xane.Radar";
+        Name = "i16xaNe.Radar";
         return true;
     }
 
@@ -59,8 +57,7 @@ public partial class I16xaNeRadar : BaseSettingsPlugin<I16xaNeRadarSettings>
         StopPathFinding();
         _markerSeenAt.Clear();
         _hadRoute.Clear();
-        _markerOffsets.Clear();
-        _labelLifts.Clear();
+        _resetMarkerLayout = true;
         _vanishing.Clear();
         if (!GameController.Game.IsInGameState && !GameController.Game.IsEscapeState) return;
 
@@ -69,7 +66,7 @@ public partial class I16xaNeRadar : BaseSettingsPlugin<I16xaNeRadarSettings>
             var data = GameController.IngameState.Data;
             _heightData = data.RawTerrainHeightData;
             _areaDimensions = data.AreaDimensions;
-            _processedTerrainData = Settings.Targets.ClearTriggerableBlockades ? data.GetClearedPathfindingData() : data.RawPathfindingData;
+            _processedTerrainData = Settings.Scan.ClearTriggerableBlockades ? data.GetClearedPathfindingData() : data.RawPathfindingData;
 
             Interlocked.Increment(ref _areaGeneration);
             _animateNextTexture = true;
@@ -79,7 +76,7 @@ public partial class I16xaNeRadar : BaseSettingsPlugin<I16xaNeRadarSettings>
         }
         catch (Exception ex)
         {
-            DebugWindow.LogError($"i16xane.Radar: area scan failed: {ex}");
+            DebugWindow.LogError($"i16xaNe.Radar: area scan failed: {ex}");
         }
     }
 
@@ -151,13 +148,13 @@ public partial class I16xaNeRadar : BaseSettingsPlugin<I16xaNeRadarSettings>
         var subMap = GetVisibleSubMap();
         var playerGrid = GetPlayerGrid();
         var playerScreen = Graphics.GridToMap(playerGrid, new Vector2(positioned.GridX, positioned.GridY), VisibleSubMap.Any);
-        var scale = Settings.Debug.CustomScale.Value;
+        var scale = Settings.Display.CustomScale.Value;
         var zero = data.TranslateGridDeltaToMapDelta(subMap, Vector2.Zero, 0);
         const float zProbe = 100f;
         return new MapProjection
         {
             PlayerGrid = playerGrid,
-            Origin = playerScreen + new Vector2(Settings.Debug.MapCenterOffsetX.Value, Settings.Debug.MapCenterOffsetY.Value) + zero * scale,
+            Origin = playerScreen + new Vector2(Settings.Display.MapCenterOffsetX.Value, Settings.Display.MapCenterOffsetY.Value) + zero * scale,
             Ex = (data.TranslateGridDeltaToMapDelta(subMap, Vector2.UnitX, 0) - zero) * scale,
             Ey = (data.TranslateGridDeltaToMapDelta(subMap, Vector2.UnitY, 0) - zero) * scale,
             Ez = (data.TranslateGridDeltaToMapDelta(subMap, Vector2.Zero, zProbe) - zero) / zProbe * scale,
@@ -170,6 +167,8 @@ public partial class I16xaNeRadar : BaseSettingsPlugin<I16xaNeRadarSettings>
     {
         Loc.En = Settings.Language == 1;
         SyncPointsLanguage();
+        // before the early returns below: points edited from the menu are saved in towns and behind panels too
+        FlushCustomPoints();
         var now = Anim.Now;
         _dt = float.IsNaN(_lastFrameAt) ? 0 : Math.Clamp(now - _lastFrameAt, 0, 0.1f);
         _lastFrameAt = now;
@@ -177,11 +176,11 @@ public partial class I16xaNeRadar : BaseSettingsPlugin<I16xaNeRadarSettings>
         TickOutlineBuild();
         UploadPendingTexture();
         if (GameController.Game.IngameState.Data.LocalPlayer == null) return;
-        if (!Settings.Debug.RenderInPeacefulZones && GameController.Area.CurrentArea.IsPeaceful) return;
+        if (!Settings.Display.RenderInPeacefulZones && GameController.Area.CurrentArea.IsPeaceful) return;
 
         var ingameUi = GameController.Game.IngameState.IngameUi;
-        if (!Settings.Debug.IgnoreFullscreenPanels && ingameUi.FullscreenPanels.Any(x => x.IsVisible)) return;
-        if (!Settings.Debug.IgnoreLargePanels && ingameUi.LargePanels.Any(x => x.IsVisible)) return;
+        if (!Settings.Display.IgnoreFullscreenPanels && ingameUi.FullscreenPanels.Any(x => x.IsVisible)) return;
+        if (!Settings.Display.IgnoreLargePanels && ingameUi.LargePanels.Any(x => x.IsVisible)) return;
 
         _rect = GameController.Window.GetWindowRectangle() with { Location = SharpDX.Vector2.Zero };
         if (ingameUi.OpenRightPanel.IsVisible) _rect.Right = ingameUi.OpenRightPanel.GetClientRectCache.Left;

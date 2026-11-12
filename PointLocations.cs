@@ -34,10 +34,10 @@ public partial class I16xaNeRadar
     ];
 
     /// <summary>Tile names/paths and seen object paths of the zone with their grid cells.</summary>
-    private ConcurrentDictionary<string, List<Vector2i>> _allTargetLocations = new();
+    private ConcurrentDictionary<string, List<Vector2i>> _zoneCells = new();
 
     /// <summary>Point id -> where it was found in this zone.</summary>
-    private ConcurrentDictionary<string, TargetLocations> _clusteredTargetLocations = new();
+    private ConcurrentDictionary<string, PointLocations> _pointLocations = new();
 
     private ConcurrentDictionary<string, List<Room>> _rooms = new();
     private List<(Regex Regex, CustomPoint Point)> _entityPoints = [];
@@ -51,7 +51,7 @@ public partial class I16xaNeRadar
     private void ScanArea()
     {
         var data = GameController.IngameState.Data;
-        _allTargetLocations = GetTileTargets();
+        _zoneCells = ReadZoneTiles();
         _rooms = new ConcurrentDictionary<string, List<Room>>(data.AreaGraphs
             .SelectMany(x => x.Rooms)
             .Select(r => new Room
@@ -66,17 +66,17 @@ public partial class I16xaNeRadar
             .GroupBy(x => x.Name)
             .ToDictionary(x => x.Key, x => x.ToList()));
 
-        _clusteredTargetLocations = new ConcurrentDictionary<string, TargetLocations>();
+        _pointLocations = new ConcurrentDictionary<string, PointLocations>();
         _entityPoints = [];
         foreach (var point in CustomPointsInArea())
             RegisterPoint(point, false);
     }
 
-    private ConcurrentDictionary<string, List<Vector2i>> GetTileTargets()
+    private ConcurrentDictionary<string, List<Vector2i>> ReadZoneTiles()
     {
         var tiles = GameController.IngameState.Data.Tiles;
         var list = tiles.Select(x => (x.Name, x.Coordinate));
-        if (Settings.Targets.IncludeTilePathsAsTargets)
+        if (Settings.Scan.MatchTilePaths)
             list = list.Concat(tiles.Select(x => (Name: x.Path, x.Coordinate)));
 
         return new ConcurrentDictionary<string, List<Vector2i>>(list
@@ -89,7 +89,7 @@ public partial class I16xaNeRadar
     private bool RememberEntityPosition(string path, Vector2i pos)
     {
         var added = false;
-        _allTargetLocations.AddOrUpdate(path, _ =>
+        _zoneCells.AddOrUpdate(path, _ =>
         {
             added = true;
             return [pos];
@@ -115,26 +115,29 @@ public partial class I16xaNeRadar
 
     public override void EntityAdded(Entity entity)
     {
+        // called for every object the game loads: the cheap checks go first
         var entityPoints = _entityPoints;
         if (entityPoints.Count == 0) return;
-        var positioned = entity.GetComponent<Positioned>();
-        if (positioned == null) return;
-
         var path = entity.Path;
         if (string.IsNullOrEmpty(path)) return;
-        var matches = entityPoints.Where(x => x.Regex.IsMatch(path)).Select(x => x.Point).ToList();
-        if (matches.Count == 0 || !RememberEntityPosition(path, positioned.GridPosNum.Truncate())) return;
+        List<CustomPoint> matches = null;
+        foreach (var (regex, point) in entityPoints)
+            if (regex.IsMatch(path)) (matches ??= []).Add(point);
+        if (matches == null) return;
+
+        var positioned = entity.GetComponent<Positioned>();
+        if (positioned == null || !RememberEntityPosition(path, positioned.GridPosNum.Truncate())) return;
 
         foreach (var point in matches)
         {
-            var old = _clusteredTargetLocations.GetValueOrDefault(point.Id);
+            var old = _pointLocations.GetValueOrDefault(point.Id);
             if (ResolveLocations(point) is not { Length: > 0 } locations) continue;
-            var target = new TargetLocations { Point = point, Locations = locations };
-            _clusteredTargetLocations[point.Id] = target;
+            var target = new PointLocations { Point = point, Locations = locations };
+            _pointLocations[point.Id] = target;
             foreach (var stale in (old?.Locations ?? []).Except(locations))
             {
                 RemoveRoute(stale);
-                _hadRoute.Remove(stale);
+                _hadRoute.TryRemove(stale, out _);
             }
 
             foreach (var location in locations.Except(old?.Locations ?? []))
@@ -165,7 +168,7 @@ public partial class I16xaNeRadar
                 .ToList();
         }
 
-        return _allTargetLocations.Where(x => regex.IsMatch(x.Key)).SelectMany(x => x.Value).Distinct().ToList();
+        return _zoneCells.Where(x => regex.IsMatch(x.Key)).SelectMany(x => x.Value).Distinct().ToList();
     }
 
     private Vector2[] Cluster(IReadOnlyCollection<Vector2i> cells, int expectedCount)
@@ -248,7 +251,7 @@ public partial class I16xaNeRadar
     private void StartPathFinding()
     {
         _pathFinder = new PathFinder(_processedTerrainData, [1, 2, 3, 4, 5]);
-        foreach (var target in _clusteredTargetLocations.Values)
+        foreach (var target in _pointLocations.Values)
         foreach (var location in target.Locations)
             AddRoute(location, target, null);
     }
@@ -263,10 +266,10 @@ public partial class I16xaNeRadar
         _pathFinder = null;
     }
 
-    private void AddRoute(Vector2 target, TargetLocations targetLocations, Entity entity)
+    private void AddRoute(Vector2 target, PointLocations pointLocations, Entity entity)
     {
         var pf = _pathFinder;
-        var point = targetLocations.Point;
+        var point = pointLocations.Point;
         if (pf == null || !point.Enabled || !_requestedRoutes.TryAdd(target, 0)) return;
 
         var routes = _routes;
@@ -289,7 +292,8 @@ public partial class I16xaNeRadar
         var state = new RouteState { NameSource = () => point.Name, Color = () => point.Color };
         _ = Task.Run(() => FindPath(pf, target, path =>
         {
-            if (path == null) return;
+            // a route stopped meanwhile (point deleted or moved) must not come back
+            if (path == null || token.IsCancellationRequested) return;
             state.Path = path;
             if (float.IsNaN(state.CreatedAt))
             {
@@ -305,30 +309,63 @@ public partial class I16xaNeRadar
             await Task.Delay(TimeSpan.FromSeconds(1), cancellationToken);
     }
 
+    /// <summary>
+    /// Flooding the map for a point is the heavy part (time and memory grow with the zone), so only a few run at once;
+    /// the other points of a big zone wait their turn instead of all starting together.
+    /// </summary>
+    private static readonly SemaphoreSlim MapScans = new(Math.Max(2, Environment.ProcessorCount / 2));
+
+    /// <summary>The player's cell, or null while there is no player (loading screen).</summary>
+    private Vector2i? PlayerCell()
+    {
+        var player = GameController.Game.IngameState?.Data?.LocalPlayer;
+        if (player == null) return null;
+        var pos = player.PosNum;
+        return new Vector2i((int)(pos.X * PoeMapExtension.WorldToGridConversion), (int)(pos.Y * PoeMapExtension.WorldToGridConversion));
+    }
+
+    /// <summary>Runs for as long as the route lives: the first path as soon as it is found, then a new one whenever the player enters another cell.</summary>
     private async Task FindPath(PathFinder pf, Vector2 point, Action<List<Vector2i>> callback, CancellationToken cancellationToken)
     {
-        var playerPosition = GetPlayerGrid();
-        var targetCell = new Vector2i((int)point.X, (int)point.Y);
-        foreach (var partial in pf.RunFirstScan(playerPosition.Truncate(), targetCell))
+        var targetCell = point.Truncate();
+        Vector2i? playerCell;
+        while ((playerCell = PlayerCell()) == null)
+            await Task.Delay(100, cancellationToken);
+
+        var reported = false;
+        await MapScans.WaitAsync(cancellationToken);
+        try
         {
-            await WaitUntilPluginEnabled(cancellationToken);
-            if (cancellationToken.IsCancellationRequested) return;
-            if (partial.Count > 0) callback(partial);
+            foreach (var partial in pf.RunFirstScan(playerCell.Value, targetCell))
+            {
+                await WaitUntilPluginEnabled(cancellationToken);
+                if (cancellationToken.IsCancellationRequested) return;
+                if (partial.Count == 0) continue;
+                callback(partial);
+                reported = true;
+            }
         }
+        finally
+        {
+            MapScans.Release();
+        }
+
+        // the map was already flooded for this spot (a point switched back on, two points on one spot): no path came from the scan
+        if (!reported) callback(pf.FindPath(playerCell.Value, targetCell));
 
         while (!cancellationToken.IsCancellationRequested)
         {
             await WaitUntilPluginEnabled(cancellationToken);
             // the path only changes when the player enters another cell
-            var newPosition = GetPlayerGrid();
-            if (playerPosition.Truncate() == newPosition.Truncate())
+            var cell = PlayerCell();
+            if (cell == null || cell.Value == playerCell.Value)
             {
                 await Task.Delay(30, cancellationToken);
                 continue;
             }
 
-            playerPosition = newPosition;
-            callback(pf.FindPath(playerPosition.Truncate(), targetCell));
+            playerCell = cell;
+            callback(pf.FindPath(cell.Value, targetCell));
         }
     }
 }

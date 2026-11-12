@@ -92,9 +92,9 @@ public partial class I16xaNeRadar
     private float _customDirtyAt;
 
     /// <summary>
-    /// Every UI language has its own point list: 0 = Русский (custom_points.json, seeded from
-    /// default_points.ru.json), 1 = English (custom_points.en.json, seeded from default_points.json,
-    /// the original targets.json). Switching the language swaps the list.
+    /// Every UI language has its own point list: 0 = Русский (custom_points.json, filled from
+    /// default_points.ru.json), 1 = English (custom_points.en.json, filled from default_points.json).
+    /// Switching the language swaps the list.
     /// </summary>
     private int _pointsLanguage = -1;
 
@@ -113,7 +113,6 @@ public partial class I16xaNeRadar
     }
 
     private string DefaultsImportedMarker => Path.Combine(ConfigDir, PointsEnglish ? "default_points.en.imported" : "default_points.imported");
-    private string LegacyOverridesFile => Path.Combine(ConfigDir, "target_overrides.json");
 
     private string CurrentAreaId => GameController.Area.CurrentArea?.Area?.Id ?? "";
     private uint CurrentAreaHash => GameController.IngameState.Data.CurrentAreaHash;
@@ -146,7 +145,7 @@ public partial class I16xaNeRadar
         catch (Exception ex)
         {
             // keep the broken file for the user instead of overwriting it with an empty list
-            DebugWindow.LogError($"i16xane.Radar: failed to load custom points: {ex.Message}");
+            DebugWindow.LogError($"i16xaNe.Radar: failed to load custom points: {ex.Message}");
             try { File.Copy(CustomPointsFile, CustomPointsFile + ".broken", true); } catch { /* best effort */ }
         }
 
@@ -166,51 +165,31 @@ public partial class I16xaNeRadar
     }
 
     /// <summary>
-    /// One-time move of the points that used to live in targets.json (shipped as default_points.json),
-    /// together with the renames, colours and hidden flags from the old target_overrides.json.
+    /// The first time a language is used, its list is filled from the shipped set. A marker file next to the list
+    /// remembers that, so points the player deletes later do not come back.
     /// </summary>
     private bool ImportDefaultPoints(List<CustomPoint> points)
     {
         if (File.Exists(DefaultsImportedMarker) || !File.Exists(DefaultPointsFile)) return false;
         try
         {
-            var defaults = ReadDefaultPoints();
-            var overrides = new Dictionary<string, LegacyOverride>();
-            // the old overrides hold the Russian renames, so they belong to the Russian list
-            if (!PointsEnglish && File.Exists(LegacyOverridesFile))
-                overrides = (JsonConvert.DeserializeObject<List<LegacyOverride>>(File.ReadAllText(LegacyOverridesFile)) ?? [])
-                    .Where(x => x.Key != null)
-                    .GroupBy(x => x.Key)
-                    .ToDictionary(x => x.Key, x => x.Last());
-
             var existing = points.Select(BindingIdentity).ToHashSet();
             var added = 0;
-            foreach (var point in defaults)
+            foreach (var point in ReadDefaultPoints())
             {
                 if (!existing.Add(BindingIdentity(point))) continue;
-
-                // old overrides were keyed by "<name>#<rooms>" and applied in every zone
-                var legacyKey = point.Bind == BindKind.Room ? $"#{point.Key}" : $"{point.Key}#";
-                if (overrides.TryGetValue(legacyKey, out var o))
-                {
-                    if (!string.IsNullOrWhiteSpace(o.Name)) point.Name = o.Name;
-                    if (o.Rgba is { } rgba) point.Rgba = rgba;
-                    if (o.Hidden) point.Enabled = false;
-                }
-
                 points.Add(point);
                 added++;
             }
 
             Directory.CreateDirectory(ConfigDir);
             File.WriteAllText(DefaultsImportedMarker, $"{DateTime.Now:O}: {added} points imported\n");
-            if (!PointsEnglish && File.Exists(LegacyOverridesFile)) File.Move(LegacyOverridesFile, LegacyOverridesFile + ".imported", true);
-            DebugWindow.LogMsg($"i16xane.Radar: added {added} points from {Path.GetFileName(DefaultPointsFile)}");
+            DebugWindow.LogMsg($"i16xaNe.Radar: added {added} points from {Path.GetFileName(DefaultPointsFile)}");
             return true;
         }
         catch (Exception ex)
         {
-            DebugWindow.LogError($"i16xane.Radar: failed to import default points: {ex.Message}");
+            DebugWindow.LogError($"i16xaNe.Radar: failed to import default points: {ex.Message}");
             return false;
         }
     }
@@ -254,16 +233,8 @@ public partial class I16xaNeRadar
         }
         catch (Exception ex)
         {
-            DebugWindow.LogError($"i16xane.Radar: failed to reset points: {ex.Message}");
+            DebugWindow.LogError($"i16xaNe.Radar: failed to reset points: {ex.Message}");
         }
-    }
-
-    private sealed class LegacyOverride
-    {
-        public string Key { get; set; }
-        public string Name { get; set; }
-        public uint? Rgba { get; set; }
-        public bool Hidden { get; set; }
     }
 
     private static string BindingIdentity(CustomPoint p) =>
@@ -294,7 +265,7 @@ public partial class I16xaNeRadar
         }
         catch (Exception ex)
         {
-            DebugWindow.LogError($"i16xane.Radar: failed to save custom points: {ex.Message}");
+            DebugWindow.LogError($"i16xaNe.Radar: failed to save custom points: {ex.Message}");
         }
     }
 
@@ -353,12 +324,12 @@ public partial class I16xaNeRadar
         var locations = ResolveLocations(point);
         if (locations is not { Length: > 0 }) return;
 
-        var target = new TargetLocations { Point = point, Locations = locations };
-        _clusteredTargetLocations[point.Id] = target;
+        var target = new PointLocations { Point = point, Locations = locations };
+        _pointLocations[point.Id] = target;
         foreach (var location in locations)
         {
             _markerSeenAt.TryRemove(location, out _);
-            _vanishing.Remove(location);
+            _vanishing.TryRemove(location, out _);
             if (startRoutes) AddRoute(location, target, null);
         }
     }
@@ -366,13 +337,13 @@ public partial class I16xaNeRadar
     private void UnregisterPoint(CustomPoint point)
     {
         _entityPoints = _entityPoints.Where(x => x.Point != point).ToList();
-        if (!_clusteredTargetLocations.TryRemove(point.Id, out var target)) return;
+        if (!_pointLocations.TryRemove(point.Id, out var target)) return;
         foreach (var location in target.Locations)
         {
             // another point may share the spot
-            if (_clusteredTargetLocations.Values.Any(t => t.Locations.Contains(location))) continue;
+            if (_pointLocations.Values.Any(t => t.Locations.Contains(location))) continue;
             RemoveRoute(location);
-            _hadRoute.Remove(location);
+            _hadRoute.TryRemove(location, out _);
         }
     }
 
