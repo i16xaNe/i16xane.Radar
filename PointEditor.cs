@@ -2,7 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using ExileCore.PoEMemory.Components;
-using ImGuiNET;
+using Hexa.NET.ImGui;
 using SharpDX;
 using Vector2 = System.Numerics.Vector2;
 using Vector4 = System.Numerics.Vector4;
@@ -525,7 +525,7 @@ public partial class I16xaNeRadar
 
         var rows = Math.Min(ed.Bindings.Count, 10);
         ed.Hovered = -1;
-        if (ImGui.BeginChild("##bindings", new Vector2(420, rows * ImGui.GetFrameHeightWithSpacing() + 8), ImGuiChildFlags.Border))
+        if (ImGui.BeginChild("##bindings", new Vector2(420, rows * ImGui.GetFrameHeightWithSpacing() + 8), ImGuiChildFlags.Borders))
         {
             for (var i = 0; i < ed.Bindings.Count; i++)
             {

@@ -19,6 +19,8 @@ Map overlay plugin for ExileApi (Path of Exile): map outline, points of interest
 
 ## Install
 
+Needs ExileApi 329.20 or newer: the plugin draws with Hexa.NET.ImGui, which the HUD ships since that version.
+
 1. Copy this folder to `ExileApi/Plugins/Source/i16xaNe.Radar`.
 2. Start the HUD - it compiles the plugin on launch.
 

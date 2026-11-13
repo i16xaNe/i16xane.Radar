@@ -1,6 +1,6 @@
 using System;
 using ExileCore;
-using ImGuiNET;
+using Hexa.NET.ImGui;
 using SharpDX;
 using Vector2 = System.Numerics.Vector2;
 using Vector4 = System.Numerics.Vector4;
@@ -52,7 +52,7 @@ public partial class I16xaNeRadar
             dl.AddLine(origin + new Vector2(SidebarWidth, 0), origin + new Vector2(SidebarWidth, height), Menu.U32(Menu.Frame));
             if (showPreview)
                 dl.AddLine(origin + new Vector2(width - PreviewWidth, 0), origin + new Vector2(width - PreviewWidth, height), Menu.U32(Menu.Frame));
-            dl.AddRect(origin, origin + new Vector2(width, height), Menu.U32(Menu.Frame), 0, ImDrawFlags.None, 1.5f);
+            dl.AddRect(origin, origin + new Vector2(width, height), Menu.U32(Menu.Frame), 0, 1.5f);
 
             ImGui.SetCursorScreenPos(origin);
             if (ImGui.BeginChild("##radarSidebar", new Vector2(SidebarWidth, height), ImGuiChildFlags.None,
@@ -192,7 +192,7 @@ public partial class I16xaNeRadar
         var max = min + size;
         var dl = ImGui.GetWindowDrawList();
         dl.AddRectFilled(min, max, Menu.U32(selected ? Menu.SegmentOnBg : Menu.SegmentBg), 2f);
-        dl.AddRect(min, max, Menu.U32(selected ? Menu.Gold : hovered ? Menu.GoldDim : Menu.SegmentBorder), 2f, ImDrawFlags.None, selected ? 1.5f : 1f);
+        dl.AddRect(min, max, Menu.U32(selected ? Menu.Gold : hovered ? Menu.GoldDim : Menu.SegmentBorder), 2f, selected ? 1.5f : 1f);
 
         const float flagHeight = 12f;
         var flagMin = new Vector2(min.X + 9, min.Y + (size.Y - flagHeight) / 2);

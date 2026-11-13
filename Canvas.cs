@@ -1,6 +1,6 @@
 using System;
 using ExileCore;
-using ImGuiNET;
+using Hexa.NET.ImGui;
 using SharpDX;
 using Vector2 = System.Numerics.Vector2;
 
@@ -71,7 +71,7 @@ internal sealed class ImGuiCanvas(ImDrawListPtr drawList) : Canvas
     public override void DrawPolyLine(Vector2[] points, Color color, float width, ImDrawFlags flags = ImDrawFlags.None)
     {
         if (points.Length < 2) return;
-        drawList.AddPolyline(ref points[0], points.Length, U32(color), flags, width);
+        drawList.AddPolyline(in points[0], points.Length, U32(color), width, flags);
     }
 
     public override void DrawCircle(Vector2 center, float radius, Color color, float thickness, int segments) =>
@@ -83,14 +83,14 @@ internal sealed class ImGuiCanvas(ImDrawListPtr drawList) : Canvas
     public override void DrawConvexPolyFilled(Vector2[] points, Color color)
     {
         if (points.Length < 3) return;
-        drawList.AddConvexPolyFilled(ref points[0], points.Length, U32(color));
+        drawList.AddConvexPolyFilled(in points[0], points.Length, U32(color));
     }
 
     public override void DrawBox(Vector2 a, Vector2 b, Color color, float rounding = 0) => drawList.AddRectFilled(a, b, U32(color), rounding);
-    public override void DrawFrame(Vector2 a, Vector2 b, Color color, int thickness) => drawList.AddRect(a, b, U32(color), 0, ImDrawFlags.None, thickness);
+    public override void DrawFrame(Vector2 a, Vector2 b, Color color, int thickness) => drawList.AddRect(a, b, U32(color), 0, thickness);
 
     public override void DrawFrame(Vector2 a, Vector2 b, Color color, float rounding, int thickness, int flags) =>
-        drawList.AddRect(a, b, U32(color), rounding, (ImDrawFlags)flags, thickness);
+        drawList.AddRect(a, b, U32(color), rounding, thickness, (ImDrawFlags)flags);
 
     public override void DrawRectFilledMultiColor(Vector2 a, Vector2 b, Color topLeft, Color topRight, Color bottomRight, Color bottomLeft) =>
         drawList.AddRectFilledMultiColor(a, b, U32(topLeft), U32(topRight), U32(bottomRight), U32(bottomLeft));

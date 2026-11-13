@@ -2,7 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using GameOffsets.Native;
-using ImGuiNET;
+using Hexa.NET.ImGui;
 using SharpDX;
 using Vector2 = System.Numerics.Vector2;
 
@@ -145,7 +145,7 @@ public partial class I16xaNeRadar
         {
             var name = texture + PreviewSuffix;
             if (tint.A == 0 || !Graphics.HasImage(name)) return;
-            dl.AddImage(Graphics.GetTextureId(name), min + offset, max + offset, Vector2.Zero, Vector2.One, ToU32(tint));
+            dl.AddImage(Menu.Texture(Graphics.GetTextureId(name)), min + offset, max + offset, Vector2.Zero, Vector2.One, ToU32(tint));
         });
     }
 
