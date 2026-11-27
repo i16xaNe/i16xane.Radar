@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Threading;
 using System.Threading.Tasks;
 using ExileCore;
 using GameOffsets.Native;
@@ -24,12 +23,14 @@ public partial class I16xaNeRadar
     private const float RebuildDelay = 0.35f;
 
     private (string Name, Image<Rgba32> Image)[] _pendingTextures;
-    private volatile bool _rebuildRequested;
+    private bool _rebuildRequested;
     private float _rebuildRequestedAt;
-    private int _building;
-    private int _areaGeneration;
+    private bool _building;
     private float _textureShownAt = float.NegativeInfinity;
-    private readonly OutlineCache _outlineCache = new();
+    private float _areaScannedAt = float.NegativeInfinity;
+    private bool _outlineReady;
+    private OutlineCache _outlineCache = new();
+    private static readonly Configuration MaskConfiguration = CreateMaskConfiguration();
 
     private readonly record struct OutlineParams(OutlineStyle Style, int EdgeThickness, float GlowRadius, float InnerShade, bool HeightAdjust, int MaxDimension);
 
@@ -38,7 +39,6 @@ public partial class I16xaNeRadar
         public int[][] Terrain;
         public bool HeightAdjust;
         public int W, H;
-        public byte[] Mask; // 1 = walkable, 2 = blocked
         public byte[] Dist; // 4-neighbour distance from walkable cell to the nearest wall, capped
         public float[] LineHalf; // half-res wall line, the source of both blurs
         public float[] WalkHalf; // half-res walkable area
@@ -50,69 +50,113 @@ public partial class I16xaNeRadar
     /// <summary>Ask for a rebuild; slider drags only cause one rebuild after the value settles.</summary>
     private void QueueOutlineTexture(bool immediate = false)
     {
-        _rebuildRequestedAt = immediate ? float.NegativeInfinity : Anim.Now;
-        _rebuildRequested = true;
+        lock (_areaLock)
+        {
+            _rebuildRequestedAt = immediate ? float.NegativeInfinity : Anim.Now;
+            if (immediate) _areaScannedAt = Anim.Now;
+            _rebuildRequested = true;
+        }
+    }
+
+    private void InvalidateOutline()
+    {
+        DisposeTextures(_pendingTextures);
+        _pendingTextures = null;
+        _outlineReady = false;
+        _rebuildRequested = false;
+        _textureShownAt = _areaScannedAt = float.NegativeInfinity;
+        _outlineCache = new OutlineCache();
+    }
+
+    private void DisposeOutlineTextures()
+    {
+        if (Graphics == null) return;
+        foreach (var name in new[] { EdgeTexture, GlowTexture, FillTexture })
+        {
+            if (Graphics.HasImage(name)) Graphics.DisposeTexture(name);
+            if (Graphics.HasImage(name + PreviewSuffix)) Graphics.DisposeTexture(name + PreviewSuffix);
+        }
     }
 
     /// <summary>Called on the render thread.</summary>
     private void TickOutlineBuild()
     {
-        if (!_rebuildRequested || Anim.Now - _rebuildRequestedAt < RebuildDelay) return;
-        var terrain = _processedTerrainData;
-        var heights = _heightData;
-        var dims = _areaDimensions;
-        if (terrain == null || heights == null || dims == null) return;
-        if (Interlocked.CompareExchange(ref _building, 1, 0) != 0) return;
-
-        _rebuildRequested = false;
-        var o = Settings.Outline;
-        var p = new OutlineParams(Styles.Get<OutlineStyle>(o.Type, Styles.OutlineNames), o.EdgeThickness.Value,
-            o.GlowRadius.Value, o.InnerShade.Value, o.HeightAdjust.Value, o.MaximumTextureDimension.Value);
-        var generation = _areaGeneration;
-        Task.Run(() =>
+        lock (_areaLock)
         {
-            try
-            {
-                var images = BuildOutlineTextures(_outlineCache, terrain, heights, dims.Value, p);
-                if (generation != Volatile.Read(ref _areaGeneration))
-                {
-                    foreach (var (_, image) in images) image.Dispose();
-                    return;
-                }
+            if (!_rebuildRequested || _building || !Settings.Outline.Enable || Anim.Now - _rebuildRequestedAt < RebuildDelay) return;
+            if (_processedTerrainData is not { } terrain || _areaDimensions is not { } dims) return;
 
-                var old = Interlocked.Exchange(ref _pendingTextures, images);
-                if (old != null)
-                    foreach (var (_, image) in old) image.Dispose();
-            }
-            catch (Exception ex)
+            _building = true;
+            _rebuildRequested = false;
+            var o = Settings.Outline;
+            var p = new OutlineParams(Styles.Get<OutlineStyle>(o.Type, Styles.OutlineNames), o.EdgeThickness.Value,
+                o.GlowRadius.Value, o.InnerShade.Value, o.HeightAdjust.Value, o.MaximumTextureDimension.Value);
+            var cache = _outlineCache;
+            var heights = _heightData;
+            _ = Task.Run(() =>
             {
-                DebugWindow.LogError($"i16xaNe.Radar: failed to build map texture: {ex}");
-            }
-            finally
-            {
-                Volatile.Write(ref _building, 0);
-            }
-        });
+                try
+                {
+                    var images = BuildOutlineTextures(cache, terrain, heights, dims, p);
+                    lock (_areaLock)
+                    {
+                        if (cache != _outlineCache) DisposeTextures(images);
+                        else
+                        {
+                            DisposeTextures(_pendingTextures);
+                            _pendingTextures = images;
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    DebugWindow.LogError($"i16xaNe.Radar: failed to build map texture: {ex}");
+                }
+                finally
+                {
+                    lock (_areaLock) _building = false;
+                }
+            });
+        }
     }
 
     /// <summary>Called on the render thread.</summary>
     private void UploadPendingTexture()
     {
-        var images = Interlocked.Exchange(ref _pendingTextures, null);
-        if (images == null) return;
-        foreach (var (name, image) in images)
+        lock (_areaLock)
         {
-            using (image)
+            if (_pendingTextures is not { } images) return;
+            _pendingTextures = null;
+            try
             {
-                Graphics.AddOrUpdateImage(name, image);
+                UploadTextures(images);
+                if (!_outlineReady) _textureShownAt = Anim.Now;
+                _outlineReady = true;
+            }
+            catch (Exception ex)
+            {
+                _outlineReady = false;
+                DebugWindow.LogError($"i16xaNe.Radar: failed to upload map texture: {ex}");
             }
         }
+    }
 
-        if (_animateNextTexture)
+    private void UploadTextures((string Name, Image<Rgba32> Image)[] images)
+    {
+        try
         {
-            _textureShownAt = Anim.Now;
-            _animateNextTexture = false;
+            foreach (var (name, image) in images) Graphics.AddOrUpdateImage(name, image);
         }
+        finally
+        {
+            DisposeTextures(images);
+        }
+    }
+
+    private static void DisposeTextures((string, Image<Rgba32>)[] images)
+    {
+        if (images == null) return;
+        foreach (var (_, image) in images) image?.Dispose();
     }
 
     /// <summary>The three mask textures of a level. <paramref name="suffix"/> is appended to their names: the menu preview builds its own set.</summary>
@@ -123,27 +167,27 @@ public partial class I16xaNeRadar
         var h = dims.Y;
         if (!ReferenceEquals(cache.Terrain, terrain) || cache.HeightAdjust != p.HeightAdjust || cache.W != w || cache.H != h)
         {
+            var mask = BuildMask(terrain, heights, w, h, p.HeightAdjust);
+            cache.Dist = BuildWallDistance(mask, w, h, 12);
+            // the stages below depend only on the level, so a change of style, thickness or glow reuses them
+            cache.LineHalf = Downsample(cache.Dist, w, h, out var hw, out var hh);
+            cache.WalkHalf = Downsample(mask, w, h, out _, out _);
+            cache.InnerHalf = Blur(cache.LineHalf, hw, hh, 3f, 2f);
+            cache.GlowRadius = float.NaN;
             cache.Terrain = terrain;
             cache.HeightAdjust = p.HeightAdjust;
             cache.W = w;
             cache.H = h;
-            cache.Mask = BuildMask(terrain, heights, w, h, p.HeightAdjust);
-            cache.Dist = BuildWallDistance(cache.Mask, w, h, 12);
-            // the stages below depend only on the level, so a change of style, thickness or glow reuses them
-            cache.LineHalf = Downsample(Array.ConvertAll(cache.Dist, d => d == 1 ? 1f : 0f), w, h, out var hw, out var hh);
-            cache.WalkHalf = Downsample(Array.ConvertAll(cache.Mask, m => m == 1 ? 1f : 0f), w, h, out _, out _);
-            cache.InnerHalf = Blur(cache.LineHalf, hw, hh, 3f, 2f);
-            cache.GlowRadius = float.NaN;
         }
 
         var hwF = (w + 1) / 2;
         var hhF = (h + 1) / 2;
         if (cache.GlowRadius != p.GlowRadius)
         {
-            cache.GlowRadius = p.GlowRadius;
             cache.GlowHalf = p.GlowRadius > 0.05f
                 ? Blur(cache.LineHalf, hwF, hhF, MathF.Max(0.5f, p.GlowRadius / 2), 2f)
                 : new float[hwF * hhF];
+            cache.GlowRadius = p.GlowRadius;
         }
 
         var edge = BuildEdge(cache.Dist, w, h, p.Style, p.EdgeThickness);
@@ -162,39 +206,55 @@ public partial class I16xaNeRadar
             }
         });
 
-        return
-        [
-            (EdgeTexture + suffix, MakeMaskImage(edgeSoft, w, h, p.MaxDimension)),
-            (GlowTexture + suffix, MakeMaskImage(cache.GlowHalf, hwF, hhF, p.MaxDimension)),
-            (FillTexture + suffix, MakeMaskImage(fill, hwF, hhF, p.MaxDimension)),
-        ];
+        var images = new (string, Image<Rgba32>)[3];
+        try
+        {
+            images[0] = (EdgeTexture + suffix, MakeMaskImage(edgeSoft, w, h, p.MaxDimension));
+            images[1] = (GlowTexture + suffix, MakeMaskImage(cache.GlowHalf, hwF, hhF, p.MaxDimension));
+            images[2] = (FillTexture + suffix, MakeMaskImage(fill, hwF, hhF, p.MaxDimension));
+            return images;
+        }
+        catch
+        {
+            DisposeTextures(images);
+            throw;
+        }
     }
 
     private static byte[] BuildMask(int[][] terrain, float[][] heights, int w, int h, bool heightAdjust)
     {
         // 0 = unknown (hole left by height projection), 1 = walkable, 2 = blocked
-        var raw = new byte[w * h];
-        Parallel.For(0, h, y =>
+        var raw = new byte[checked(w * h)];
+        if (!heightAdjust || heights == null)
         {
-            var row = terrain[y];
-            var hRow = heights[y];
-            for (var x = 0; x < w; x++)
+            Parallel.For(0, h, y =>
             {
-                var value = row[x] == 0 ? (byte)2 : (byte)1;
-                if (!heightAdjust)
-                {
-                    raw[y * w + x] = value;
-                    continue;
-                }
+                var row = y < terrain.Length ? terrain[y] : null;
+                var present = Math.Min(w, row?.Length ?? 0);
+                for (var x = 0; x < present; x++) raw[y * w + x] = row[x] == 0 ? (byte)2 : (byte)1;
+                Array.Fill(raw, (byte)2, y * w + present, w - present);
+            });
+            return raw;
+        }
 
-                // shift by half of the vertical offset the cell gets when projected in 3d
-                var off = (int)(hRow[x / 2 * 2] / GridToWorldMultiplier / 2);
+        // Projected rows can land on the same cell. Prefer walkable cells consistently.
+        for (var y = 0; y < Math.Min(h, terrain.Length); y++)
+        {
+            if (terrain[y] is not { } row) continue;
+            var heightRow = y < heights.Length ? heights[y] : null;
+            for (var x = 0; x < Math.Min(w, row.Length); x++)
+            {
+                var heightX = x & ~1;
+                var z = heightRow != null && heightX < heightRow.Length ? heightRow[heightX] : 0;
+                var off = float.IsFinite(z) ? (int)(z / GridToWorldMultiplier / 2) : 0;
                 var tx = x - off;
                 var ty = y - off;
-                if (tx >= 0 && tx < w && ty >= 0 && ty < h)
-                    raw[ty * w + tx] = value;
+                if ((uint)tx >= (uint)w || (uint)ty >= (uint)h) continue;
+                var index = ty * w + tx;
+                if (row[x] != 0) raw[index] = 1;
+                else if (raw[index] == 0) raw[index] = 2;
             }
-        });
+        }
 
         var mask = new byte[w * h];
         Parallel.For(0, h, y =>
@@ -295,7 +355,7 @@ public partial class I16xaNeRadar
         return h ^ (h >> 15);
     }
 
-    private static float[] Downsample(float[] src, int w, int h, out int hw, out int hh)
+    private static float[] Downsample(byte[] src, int w, int h, out int hw, out int hh)
     {
         var dw = hw = (w + 1) / 2;
         var dh = hh = (h + 1) / 2;
@@ -309,7 +369,7 @@ public partial class I16xaNeRadar
                 for (var sy = y * 2; sy < Math.Min(h, y * 2 + 2); sy++)
                 for (var sx = x * 2; sx < Math.Min(w, x * 2 + 2); sx++)
                 {
-                    sum += src[sy * w + sx];
+                    if (src[sy * w + sx] == 1) sum++;
                     count++;
                 }
 
@@ -321,21 +381,38 @@ public partial class I16xaNeRadar
 
     private static Image<Rgba32> MakeMaskImage(float[] alpha, int w, int h, int maxDimension)
     {
-        var pixels = new Rgba32[alpha.Length];
-        for (var i = 0; i < alpha.Length; i++)
-            pixels[i] = new Rgba32(255, 255, 255, (byte)(Anim.Clamp01(alpha[i]) * 255));
+        var image = new Image<Rgba32>(MaskConfiguration, w, h);
+        try
+        {
+            image.ProcessPixelRows(accessor =>
+            {
+                for (var y = 0; y < h; y++)
+                {
+                    var row = accessor.GetRowSpan(y);
+                    for (var x = 0; x < w; x++)
+                        row[x] = new Rgba32(255, 255, 255, (byte)(Anim.Clamp01(alpha[y * w + x]) * 255));
+                }
+            });
+            if (Math.Max(w, h) <= maxDimension) return image;
 
+            var scale = maxDimension / (float)Math.Max(w, h);
+            image.Mutate(MaskConfiguration, c => c.Resize(Math.Max(1, (int)(w * scale)), Math.Max(1, (int)(h * scale))));
+            var contiguous = image.Clone(MaskConfiguration);
+            image.Dispose();
+            return contiguous;
+        }
+        catch
+        {
+            image.Dispose();
+            throw;
+        }
+    }
+
+    private static Configuration CreateMaskConfiguration()
+    {
         var configuration = Configuration.Default.Clone();
         configuration.PreferContiguousImageBuffers = true;
-        using var image = Image.LoadPixelData<Rgba32>(configuration, pixels, w, h);
-        if (Math.Max(w, h) > maxDimension)
-        {
-            var scale = maxDimension / (float)Math.Max(w, h);
-            image.Mutate(configuration, c => c.Resize(Math.Max(1, (int)(w * scale)), Math.Max(1, (int)(h * scale))));
-        }
-
-        // the resize processor ignores our allocation settings, clone to get a contiguous buffer again
-        return image.Clone(configuration);
+        return configuration;
     }
 
     /// <summary>

@@ -1,21 +1,21 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Threading;
 using System.Text.RegularExpressions;
+using ExileCore.PoEMemory.MemoryObjects;
 using GameOffsets.Native;
 using SharpDX;
 using Vector2 = System.Numerics.Vector2;
 
 namespace I16xaNeRadar;
 
-public class Room
+internal readonly record struct Room(int MinX, int MaxX, int MinY, int MaxY)
 {
-    public string Name { get; set; }
-    public int MinX { get; set; }
-    public int MaxX { get; set; }
-    public int MinY { get; set; }
-    public int MaxY { get; set; }
+    public Vector2i Centre => new((MinX + MaxX) / 2, (MinY + MaxY) / 2);
 }
+
+internal readonly record struct MarkerKey(string PointId, Vector2 Location);
 
 /// <summary>Where a custom point was found in the current zone.</summary>
 public class PointLocations
@@ -37,6 +37,9 @@ public class RouteState
     public string Name => NameSource?.Invoke() ?? "";
     public Func<Color> Color { get; init; }
     public float CreatedAt { get; set; } = float.NaN;
+    internal CancellationTokenSource Cancellation;
+    internal Entity WatchedEntity;
+    internal volatile float CompletedAt = float.NaN;
 
     // render-thread state for smoothing and animations
     public PathGeometry Geometry;
@@ -134,6 +137,6 @@ public static class Extensions
 
     /// <summary>A mask with * (anything) and ? (one character) as a regex over the whole string, ignoring case.</summary>
     public static Regex ToLikeRegex(this string pattern) =>
-        new("^" + Regex.Escape(pattern).Replace(@"\*", ".*").Replace(@"\?", ".") + "$",
-            RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.CultureInvariant);
+        new(@"\A" + Regex.Escape(pattern).Replace(@"\*", ".*").Replace(@"\?", ".") + @"\z",
+            RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
 }

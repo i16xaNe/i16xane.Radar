@@ -26,14 +26,14 @@ public partial class I16xaNeRadar
     private void DrawOutline(MapProjection p)
     {
         var o = Settings.Outline;
-        if (!o.Enable || _areaDimensions == null) return;
+        if (!o.Enable || !_outlineReady || _areaDimensions is not { } dims) return;
 
         var anim = Settings.Animation;
         var alpha = (anim.FadeInMap ? Anim.EaseOutCubic((Anim.Now - _textureShownAt) / anim.FadeInDuration) : 1f) * _mapFade;
         if (anim.BreathingOutline) alpha *= 0.85f + 0.15f * Anim.Wave(4f);
 
-        var w = (float)_areaDimensions.Value.X;
-        var h = (float)_areaDimensions.Value.Y;
+        var w = (float)dims.X;
+        var h = (float)dims.Y;
         var q0 = p.ToScreen(new Vector2(0, 0), false);
         var q1 = p.ToScreen(new Vector2(w, 0), false);
         var q2 = p.ToScreen(new Vector2(w, h), false);
@@ -90,7 +90,8 @@ public partial class I16xaNeRadar
     {
         if (!Settings.Animation.ScanRing) return;
         const float duration = 1.8f;
-        var t = (Anim.Now - _textureShownAt) / duration;
+        var startedAt = Settings.Outline.Enable ? _textureShownAt : _areaScannedAt;
+        var t = (Anim.Now - startedAt) / duration;
         if (t is < 0 or > 1) return;
 
         var color = Settings.Outline.EdgeColor.Value;
@@ -163,7 +164,7 @@ public partial class I16xaNeRadar
 
         var playerD = suffix[0] + Vector2.Distance(playerGrid, new Vector2(path[0].X, path[0].Y));
         var lowD = MathF.Max(0, MathF.Max(playerD - maxFromPlayer, playerD * (1 - Anim.Clamp01(reveal))));
-        var result = new List<PathPoint>((int)(playerD / spacing) + 3) { new(playerGrid, playerD) };
+        var result = new List<PathPoint>((int)((playerD - lowD) / spacing) + 3) { new(playerGrid, playerD) };
         var shownBefore = display.Shown;
         var next = display.Spare;
         next.Clear();
@@ -363,40 +364,43 @@ public partial class I16xaNeRadar
 
     private void DrawPolyFaded(List<PathPoint> samples, Vector2[] pts, float width, Color color, PathLook look, Func<float, float> fade)
     {
+        var opaqueColor = color.WithAlpha(look.Opacity);
         if (fade == null)
         {
-            Canvas.DrawPolyLine(pts, color.WithAlpha(look.Opacity), width);
+            Canvas.DrawPolyLine(pts, opaqueColor, width);
             return;
         }
 
         // fully opaque stretches go out as one polyline (clean joints), fading ones per segment with a gradient
-        var run = new List<Vector2>();
-        void Flush()
+        var runStart = -1;
+        void Flush(int end)
         {
-            if (run.Count > 1) Canvas.DrawPolyLine(run.ToArray(), color.WithAlpha(look.Opacity), width);
-            run.Clear();
+            if (runStart < 0) return;
+            var run = runStart == 0 && end == pts.Length ? pts : pts[runStart..end];
+            Canvas.DrawPolyLine(run, opaqueColor, width);
+            runStart = -1;
         }
 
+        var fa = fade(samples[0].FromEnd);
         for (var i = 1; i < pts.Length; i++)
         {
             var a = pts[i - 1];
             var b = pts[i];
-            var fa = fade(samples[i - 1].FromEnd);
             var fb = fade(samples[i].FromEnd);
             if (fa >= 0.999f && fb >= 0.999f)
             {
-                if (run.Count == 0) run.Add(a);
-                run.Add(b);
-                continue;
+                if (runStart < 0) runStart = i - 1;
             }
-
-            Flush();
-            if (fa <= 0.001f && fb <= 0.001f) continue;
-            if (!_rect.Contains(a.X, a.Y) && !_rect.Contains(b.X, b.Y)) continue;
-            Canvas.DrawLine(a, b, width, color.WithAlpha(look.Opacity * fa), color.WithAlpha(look.Opacity * fb));
+            else
+            {
+                Flush(i);
+                if ((fa > 0.001f || fb > 0.001f) && (_rect.Contains(a.X, a.Y) || _rect.Contains(b.X, b.Y)))
+                    Canvas.DrawLine(a, b, width, color.WithAlpha(look.Opacity * fa), color.WithAlpha(look.Opacity * fb));
+            }
+            fa = fb;
         }
 
-        Flush();
+        Flush(pts.Length);
     }
 
     /// <summary>0 at the player, smoothly reaching 1 after <paramref name="length"/> cells along the path.</summary>
@@ -440,11 +444,12 @@ public partial class I16xaNeRadar
         foreach (var (_, route) in _routes)
         {
             var path = route.Path;
-            if (path is not { Count: > 1 }) continue;
+            if (path is not { Count: > 0 } || !float.IsNaN(route.CompletedAt)) continue;
 
             var reveal = Settings.Animation.PathDrawIn ? Anim.EaseOutCubic((Anim.Now - route.CreatedAt) / 0.9f) : 1f;
             var samples = RoundCorners(SamplePath(PathGeometry.For(route, path), p.PlayerGrid, s.Smoothing.Value, s.Smoothing.Value, float.MaxValue, reveal,
                 route.MapDisplay, follow), s.Rounding.Value);
+            if (samples.Count < 2) continue;
             var screen = new Vector2[samples.Count];
             for (var i = 0; i < samples.Count; i++) screen[i] = p.ToScreen(samples[i].Grid);
 
@@ -459,7 +464,7 @@ public partial class I16xaNeRadar
 
     #region World paths
 
-    private void DrawWorldPaths(bool largeMapVisible)
+    private void DrawWorldPaths(bool largeMapVisible, Vector2 playerGrid)
     {
         var s = Settings.WorldPaths;
         if (!s.Enable || s.OnlyWithClosedMap && largeMapVisible) return;
@@ -468,7 +473,6 @@ public partial class I16xaNeRadar
         var render = player?.GetComponent<Render>();
         if (render == null) return;
         var camera = GameController.IngameState.Camera;
-        var playerGrid = GetPlayerGrid();
         var look = new PathLook(
             Styles.Get<PathLineStyle>(s.Line, Styles.LineNames),
             Styles.Get<PathFlowStyle>(s.Flow, Styles.FlowNames),
@@ -478,7 +482,7 @@ public partial class I16xaNeRadar
         foreach (var (_, route) in _routes)
         {
             var path = route.Path;
-            if (path is not { Count: > 1 }) continue;
+            if (path is not { Count: > 0 } || !float.IsNaN(route.CompletedAt)) continue;
 
             var samples = RoundCorners(SamplePath(PathGeometry.For(route, path), playerGrid, s.Smoothing.Value, s.Smoothing.Value, s.MaxLength.Value, 1f,
                 route.WorldDisplay, follow), s.Rounding.Value);
@@ -510,39 +514,27 @@ public partial class I16xaNeRadar
 
     #region Markers
 
-    // touched by the render thread and by zone / object events, hence concurrent
-    private readonly ConcurrentDictionary<Vector2, byte> _hadRoute = new();
-    private readonly ConcurrentDictionary<Vector2, (float At, Color Color)> _vanishing = new();
-
     private sealed class MarkerItem
     {
-        public Vector2 Location, Anchor, Pos;
+        public MarkerKey Key;
+        public Vector2 Anchor, Pos;
         public Color Color;
         public float Pop, Phase, NearBurst, Lift;
         public bool Near;
         public string Label;
-        public string PointId;
         public int Distance;
     }
 
-    // render thread only; a zone change asks for a reset through _resetMarkerLayout
-    private readonly Dictionary<Vector2, Vector2> _markerOffsets = new();
-    private readonly Dictionary<Vector2, float> _labelLifts = new();
-    private volatile bool _resetMarkerLayout;
+    private readonly ConcurrentDictionary<MarkerKey, Vector2> _markerOffsets = new();
+    private readonly ConcurrentDictionary<MarkerKey, float> _labelLifts = new();
 
     private void DrawMarkers(MapProjection p, bool collectOffscreen)
     {
-        if (_resetMarkerLayout)
-        {
-            _resetMarkerLayout = false;
-            _markerOffsets.Clear();
-            _labelLifts.Clear();
-        }
-
         var s = Settings.Markers;
         if (!s.Enable) return;
 
         var anim = Settings.Animation;
+        var now = Anim.Now;
         var inner = _rect;
         inner.Inflate(-30, -30);
         var items = new List<MarkerItem>();
@@ -555,41 +547,40 @@ public partial class I16xaNeRadar
             var color = point.Color;
             foreach (var location in target.Locations)
             {
-                var route = _routes.GetValueOrDefault(location);
+                var key = new MarkerKey(point.Id, location);
+                var route = _routes.GetValueOrDefault(key);
                 var pos = p.ToScreen(location);
                 var phase = (location.X * 0.013f + location.Y * 0.007f) % 1f;
 
-                // a route that disappears means the target is done (e.g. the chest was opened)
-                if (route != null) _hadRoute.TryAdd(location, 0);
-                else if (_hadRoute.TryRemove(location, out _)) _vanishing[location] = (Anim.Now, color);
-                if (_vanishing.TryGetValue(location, out var vanish))
+                if (route != null && !float.IsNaN(route.CompletedAt))
                 {
-                    if (anim.VanishBurst) DrawVanishBurst(pos, vanish.Color, (Anim.Now - vanish.At) / 0.8f, phase);
+                    if (anim.VanishBurst) DrawVanishBurst(pos, color, (now - route.CompletedAt) / 0.8f, phase);
                     continue;
                 }
 
                 var nearBurst = float.PositiveInfinity;
                 var near = false;
-                if (route?.Path is { } path && anim.ProximityFlash)
+                var distance = route?.Path?.Count ?? -1;
+                if (route != null && anim.ProximityFlash)
                 {
-                    near = path.Count <= anim.ProximityDistance;
-                    if (near && !route.IsNear) route.NearAt = Anim.Now;
+                    near = distance >= 0 && distance <= anim.ProximityDistance;
+                    if (near && !route.IsNear) route.NearAt = now;
                     route.IsNear = near;
-                    nearBurst = (Anim.Now - route.NearAt) / 0.9f;
+                    nearBurst = (now - route.NearAt) / 0.9f;
                 }
 
-                var seen = _markerSeenAt.GetOrAdd(location, _ => Anim.Now);
-                var pop = Anim.EaseOutBack((Anim.Now - seen) / 0.5f);
+                var seen = _markerSeenAt.GetOrAdd(key, now);
+                var pop = Anim.EaseOutBack((now - seen) / 0.5f);
                 if (collectOffscreen && !inner.Contains(pos.X, pos.Y))
                 {
-                    _offscreen.Add((pos, color, route?.Path?.Count ?? -1));
+                    if (s.OffscreenArrows) _offscreen.Add((pos, color, distance));
                     continue;
                 }
 
                 items.Add(new MarkerItem
                 {
-                    Location = location, Anchor = pos, Pos = pos, Color = color, Pop = pop, Phase = phase,
-                    Near = near, NearBurst = nearBurst, Label = label, PointId = point.Id, Distance = route?.Path?.Count ?? -1,
+                    Key = key, Anchor = pos, Pos = pos, Color = color, Pop = pop, Phase = phase,
+                    Near = near, NearBurst = nearBurst, Label = label, Distance = distance,
                 });
             }
         }
@@ -599,8 +590,6 @@ public partial class I16xaNeRadar
         foreach (var item in items)
         {
             // where the marker really is on the screen, after overlapping ones were moved apart: the hotkey looks here
-            _markerScreen.Add((item.Pos, item.PointId));
-
             if (Vector2.Distance(item.Anchor, item.Pos) > 3)
             {
                 // the marker was pushed aside: a thin leader shows where it really is
@@ -609,8 +598,9 @@ public partial class I16xaNeRadar
             }
 
             var pos = item.Pos;
-            if (anim.MarkerBob) pos.Y -= 2.5f * MathF.Sin((Anim.Now / 1.8f + item.Phase) * MathF.Tau);
-            var angle = anim.MarkerSpin ? Anim.Now * 0.9f + item.Phase * MathF.Tau : 0f;
+            if (anim.MarkerBob) pos.Y -= 2.5f * MathF.Sin((now / 1.8f + item.Phase) * MathF.Tau);
+            _markerScreen.Add((pos, item.Key.PointId));
+            var angle = anim.MarkerSpin ? now * 0.9f + item.Phase * MathF.Tau : 0f;
             DrawMarker(pos, item.Color, item.Pop, item.Phase, _mapFade, angle, item.Near, item.NearBurst);
             item.Pos = pos;
         }
@@ -628,6 +618,7 @@ public partial class I16xaNeRadar
     {
         var size = Settings.Markers.Size.Value;
         var minDistance = size * 2.6f;
+        var minDistanceSquared = minDistance * minDistance;
         var targets = items.Select(x => x.Anchor).ToArray();
         for (var iteration = 0; iteration < 10; iteration++)
         {
@@ -636,8 +627,9 @@ public partial class I16xaNeRadar
             for (var j = i + 1; j < targets.Length; j++)
             {
                 var d = targets[j] - targets[i];
-                var length = d.Length();
-                if (length >= minDistance) continue;
+                var distanceSquared = d.LengthSquared();
+                if (distanceSquared >= minDistanceSquared) continue;
+                var length = MathF.Sqrt(distanceSquared);
                 // identical spots get a stable direction from their index
                 var dir = length > 0.01f ? d / length : new Vector2(MathF.Cos(j * 2.4f), MathF.Sin(j * 2.4f));
                 var push = dir * (minDistance - length) / 2;
@@ -653,8 +645,8 @@ public partial class I16xaNeRadar
         for (var i = 0; i < items.Count; i++)
         {
             var wanted = targets[i] - items[i].Anchor;
-            var offset = _markerOffsets.TryGetValue(items[i].Location, out var shown) ? shown + (wanted - shown) * follow : wanted;
-            _markerOffsets[items[i].Location] = offset;
+            var offset = _markerOffsets.TryGetValue(items[i].Key, out var shown) ? shown + (wanted - shown) * follow : wanted;
+            _markerOffsets[items[i].Key] = offset;
             items[i].Pos = items[i].Anchor + offset;
         }
 
@@ -665,20 +657,24 @@ public partial class I16xaNeRadar
         foreach (var item in items.OrderBy(x => x.Pos.Y))
         {
             var labelSize = MeasureLabel(item.Label, item.Distance);
+            if (labelSize == Vector2.Zero) continue;
             var bottom = item.Pos.Y - size * 1.6f - 7;
             var rect = new RectangleF(item.Pos.X - labelSize.X / 2, bottom - labelSize.Y, labelSize.X, labelSize.Y);
             var lift = 0f;
-            for (var attempt = 0; attempt < 8 && placed.Any(r => r.Intersects(rect)); attempt++)
+            for (var attempt = 0; attempt < 8; attempt++)
             {
-                var blocker = placed.Where(r => r.Intersects(rect)).Min(r => r.Top);
+                var blocker = float.PositiveInfinity;
+                foreach (var other in placed)
+                    if (other.Intersects(rect)) blocker = MathF.Min(blocker, other.Top);
+                if (float.IsPositiveInfinity(blocker)) break;
                 var step = rect.Bottom - blocker + 3;
                 lift += step;
                 rect.Y -= step;
             }
 
             placed.Add(rect);
-            var shownLift = _labelLifts.TryGetValue(item.Location, out var l) ? l + (lift - l) * follow : lift;
-            _labelLifts[item.Location] = shownLift;
+            var shownLift = _labelLifts.TryGetValue(item.Key, out var l) ? l + (lift - l) * follow : lift;
+            _labelLifts[item.Key] = shownLift;
             item.Lift = shownLift;
         }
     }
@@ -939,35 +935,58 @@ public partial class I16xaNeRadar
 
     #region Legend
 
+    private readonly record struct LegendEntry(RouteState Route, string Name, int Distance);
+
+    private readonly Dictionary<string, LegendEntry> _closestRoutes = new();
+    private readonly List<LegendEntry> _legendEntries = [];
+
     private void DrawLegend()
     {
         var s = Settings.Legend;
         if (!s.Enable || _routes.IsEmpty) return;
 
-        var entries = _routes.Select(x => x.Value)
-            .Where(r => r.Path != null)
-            .GroupBy(r => r.Name)
-            .Select(g => g.MinBy(r => r.Path.Count))
-            .OrderBy(r => r.Path.Count)
-            .Take(s.MaxRows.Value)
-            .ToList();
-        if (entries.Count == 0) return;
-        DrawLegendPanel(entries, new Vector2(s.PositionX.Value, s.PositionY.Value), _dt);
+        _closestRoutes.Clear();
+        foreach (var (key, route) in _routes)
+        {
+            if (route.Path is not { } path || !float.IsNaN(route.CompletedAt)) continue;
+            if (!_closestRoutes.TryGetValue(key.PointId, out var previous) || previous.Distance > path.Count)
+                _closestRoutes[key.PointId] = new LegendEntry(route, route.Name, path.Count);
+        }
+
+        _legendEntries.Clear();
+        _legendEntries.AddRange(_closestRoutes.Values);
+        _legendEntries.Sort(static (a, b) =>
+        {
+            var distance = a.Distance.CompareTo(b.Distance);
+            return distance != 0 ? distance : StringComparer.Ordinal.Compare(a.Name, b.Name);
+        });
+        var count = Math.Clamp(s.MaxRows.Value, 0, _legendEntries.Count);
+        if (count > 0) DrawLegendPanel(_legendEntries, count, new Vector2(s.PositionX.Value, s.PositionY.Value), _dt);
+        _legendEntries.Clear();
+        _closestRoutes.Clear();
     }
 
     /// <summary>The legend box at <paramref name="origin"/>; also used by the menu preview. Returns its size.</summary>
-    private Vector2 DrawLegendPanel(List<RouteState> entries, Vector2 origin, float dt)
+    private Vector2 DrawLegendPanel(IReadOnlyList<LegendEntry> entries, int count, Vector2 origin, float dt)
     {
         var s = Settings.Legend;
 
         // distances roll smoothly instead of ticking every cell
         var animate = Settings.Animation.LegendAnimation.Value;
-        foreach (var route in entries)
+        var follow = 1 - MathF.Exp(-dt * 6f);
+        var nameWidth = 0f;
+        var distWidth = 0f;
+        var maxShown = 0f;
+        for (var i = 0; i < count; i++)
         {
-            var actual = route.Path.Count;
+            var (route, name, actual) = entries[i];
             route.ShownDistance = !animate || float.IsNaN(route.ShownDistance)
                 ? actual
-                : route.ShownDistance + (actual - route.ShownDistance) * (1 - MathF.Exp(-dt * 6f));
+                : route.ShownDistance + (actual - route.ShownDistance) * follow;
+            maxShown = MathF.Max(maxShown, route.ShownDistance);
+            nameWidth = MathF.Max(nameWidth, Canvas.MeasureText(name).X);
+            if (s.ShowDistance)
+                distWidth = MathF.Max(distWidth, Canvas.MeasureText(((int)MathF.Round(route.ShownDistance)).ToString()).X + 14);
         }
 
         var style = Styles.Get<LegendStyle>(s.Type, Styles.LegendNames);
@@ -979,10 +998,8 @@ public partial class I16xaNeRadar
         var title = T("Точки", "Points");
         var titleSize = Canvas.MeasureText(title);
         var titleHeight = compact ? 0 : titleSize.Y + 10;
-        var nameWidth = entries.Max(e => Canvas.MeasureText(e.Name).X);
-        var distWidth = s.ShowDistance ? entries.Max(e => Canvas.MeasureText(e.Path.Count.ToString()).X) + 14 : 0;
         var width = MathF.Max(nameWidth + distWidth + 30, titleSize.X + 60) + pad * 2;
-        var height = pad * 2 + titleHeight + entries.Count * rowHeight;
+        var height = pad * 2 + titleHeight + count * rowHeight;
         var p2 = origin + new Vector2(width, height);
 
         // panel
@@ -1031,10 +1048,9 @@ public partial class I16xaNeRadar
             }
         }
 
-        var maxShown = entries.Max(e => e.ShownDistance);
-        for (var i = 0; i < entries.Count; i++)
+        for (var i = 0; i < count; i++)
         {
-            var route = entries[i];
+            var (route, name, _) = entries[i];
             var appear = Anim.EaseOutCubic((Anim.Now - route.CreatedAt) / 0.4f);
             var y = origin.Y + pad + titleHeight + i * rowHeight;
             var x = origin.X + pad + (1 - appear) * 10;
@@ -1057,8 +1073,8 @@ public partial class I16xaNeRadar
             var iconSize = compact ? 3f : 3.8f;
             Canvas.DrawConvexPolyFilled(Diamond(icon, iconSize + 1.2f, iconAngle), Shadow.WithAlpha(0.8f * appear));
             Canvas.DrawConvexPolyFilled(Diamond(icon, iconSize, iconAngle), color.WithAlpha(appear));
-            var textY = y + (lineHeight - Canvas.MeasureText(route.Name).Y) / 2 - 1;
-            Canvas.DrawText(route.Name, new Vector2(x + 18, textY), Settings.Markers.LabelTextColor.Value.WithAlpha(appear));
+            var textY = y + (lineHeight - Canvas.MeasureText(name).Y) / 2 - 1;
+            Canvas.DrawText(name, new Vector2(x + 18, textY), Settings.Markers.LabelTextColor.Value.WithAlpha(appear));
 
             if (s.ShowDistance)
             {

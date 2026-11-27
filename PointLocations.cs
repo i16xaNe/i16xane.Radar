@@ -2,9 +2,9 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using ExileCore;
 using ExileCore.PoEMemory.Components;
 using ExileCore.PoEMemory.MemoryObjects;
 using ExileCore.Shared.Helpers;
@@ -14,358 +14,360 @@ using Vector2 = System.Numerics.Vector2;
 
 namespace I16xaNeRadar;
 
-/// <summary>
-/// Finding custom points in the current layout (tiles, objects, rooms, coordinates) and pathfinding to them.
-/// </summary>
+/// <summary>Finds point bindings in the current zone and keeps their routes up to date.</summary>
 public partial class I16xaNeRadar
 {
     private static readonly Color[] Palette =
     [
-        // muted tones in the spirit of PoE item rarities and UI accents
-        new Color(210, 180, 110), // old gold
-        new Color(190, 110, 55),  // unique bronze
-        new Color(70, 160, 150),  // gem teal
-        new Color(120, 135, 200), // magic blue
-        new Color(175, 70, 60),   // blood red
-        new Color(140, 165, 85),  // moss green
-        new Color(160, 120, 180), // faded violet
-        new Color(215, 205, 175), // parchment
-        new Color(220, 150, 60),  // amber
+        new Color(210, 180, 110), new Color(190, 110, 55), new Color(70, 160, 150),
+        new Color(120, 135, 200), new Color(175, 70, 60), new Color(140, 165, 85),
+        new Color(160, 120, 180), new Color(215, 205, 175), new Color(220, 150, 60),
     ];
 
-    /// <summary>Tile names/paths and seen object paths of the zone with their grid cells.</summary>
-    private ConcurrentDictionary<string, List<Vector2i>> _zoneCells = new();
-
-    /// <summary>Point id -> where it was found in this zone.</summary>
-    private ConcurrentDictionary<string, PointLocations> _pointLocations = new();
-
-    private ConcurrentDictionary<string, List<Room>> _rooms = new();
-    private List<(Regex Regex, CustomPoint Point)> _entityPoints = [];
-    private ConcurrentDictionary<Vector2, RouteState> _routes = new();
-    private ConcurrentDictionary<Vector2, byte> _requestedRoutes = new();
-    private ConcurrentDictionary<Vector2, CancellationTokenSource> _routeCts = new();
-
-    private CancellationTokenSource _findPathsCts = new();
+    private readonly object _areaLock = new();
+    private Dictionary<string, Vector2i[]> _tiles = new(StringComparer.OrdinalIgnoreCase);
+    private Dictionary<string, Room[]> _rooms = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, Dictionary<Vector2i, Entity>> _entityCells = new(StringComparer.OrdinalIgnoreCase);
+    private volatile CustomPoint[] _entityPoints = [];
+    private readonly ConcurrentDictionary<string, PointLocations> _pointLocations = new();
+    private readonly ConcurrentDictionary<MarkerKey, RouteState> _routes = new();
     private PathFinder _pathFinder;
+
+    private sealed record PlayerCell(Vector2i Cell);
+
+    private volatile PlayerCell _pathPlayer;
+    private float _nextEntityCheck;
+    private static readonly SemaphoreSlim MapScans = new(Math.Clamp(Environment.ProcessorCount / 2, 2, 4));
 
     private void ScanArea()
     {
         var data = GameController.IngameState.Data;
-        _zoneCells = ReadZoneTiles();
-        _rooms = new ConcurrentDictionary<string, List<Room>>(data.AreaGraphs
-            .SelectMany(x => x.Rooms)
-            .Select(r => new Room
-            {
-                Name = r.Name,
-                MinX = r.MinCoord.X * PoeMapExtension.TileToGridConversion,
-                MinY = r.MinCoord.Y * PoeMapExtension.TileToGridConversion,
-                MaxX = r.MaxCoord.X * PoeMapExtension.TileToGridConversion,
-                MaxY = r.MaxCoord.Y * PoeMapExtension.TileToGridConversion
-            })
-            .Where(x => !string.IsNullOrEmpty(x.Name))
-            .GroupBy(x => x.Name)
-            .ToDictionary(x => x.Key, x => x.ToList()));
-
-        _pointLocations = new ConcurrentDictionary<string, PointLocations>();
-        _entityPoints = [];
-        foreach (var point in CustomPointsInArea())
-            RegisterPoint(point, false);
-    }
-
-    private ConcurrentDictionary<string, List<Vector2i>> ReadZoneTiles()
-    {
-        var tiles = GameController.IngameState.Data.Tiles;
-        var list = tiles.Select(x => (x.Name, x.Coordinate));
+        var tiles = data.Tiles.Select(t => (t.Name, t.Coordinate));
         if (Settings.Scan.MatchTilePaths)
-            list = list.Concat(tiles.Select(x => (Name: x.Path, x.Coordinate)));
+            tiles = tiles.Concat(data.Tiles.Select(t => (Name: t.Path, t.Coordinate)));
 
-        return new ConcurrentDictionary<string, List<Vector2i>>(list
-            .Where(x => !string.IsNullOrEmpty(x.Name))
-            .GroupBy(x => x.Name)
-            .ToDictionary(x => x.Key, x => x.Select(p => p.Coordinate).Distinct().ToList()));
+        _tiles = tiles
+            .Where(t => !string.IsNullOrEmpty(t.Name))
+            .GroupBy(t => t.Name, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.Select(t => t.Coordinate).Distinct().ToArray(), StringComparer.OrdinalIgnoreCase);
+
+        const int scale = PoeMapExtension.TileToGridConversion;
+        _rooms = data.AreaGraphs.SelectMany(g => g.Rooms)
+            .Where(r => !string.IsNullOrEmpty(r.Name))
+            .GroupBy(r => r.Name, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.Select(r => new Room(
+                r.MinCoord.X * scale, r.MaxCoord.X * scale, r.MinCoord.Y * scale, r.MaxCoord.Y * scale)).ToArray(),
+                StringComparer.OrdinalIgnoreCase);
+
+        var points = CustomPointsInArea().Where(p => p.Enabled).ToArray();
+        _entityPoints = points.Where(p => p.Bind == BindKind.Entity && p.IsBound).ToArray();
+        if (_entityPoints.Length > 0) CollectEntityPositions(_entityPoints);
+        foreach (var point in points) RefreshLocations(point);
     }
 
-    /// <summary>Remembers an object position; returns false if it was already known.</summary>
-    private bool RememberEntityPosition(string path, Vector2i pos)
+    private void ClearLocations()
     {
-        var added = false;
-        _zoneCells.AddOrUpdate(path, _ =>
-        {
-            added = true;
-            return [pos];
-        }, (_, l) =>
-        {
-            if (l.Contains(pos)) return l;
-            added = true;
-            return [..l, pos];
-        });
-        return added;
+        _entityPoints = [];
+        _entityCells.Clear();
+        _tiles = new(StringComparer.OrdinalIgnoreCase);
+        _rooms = new(StringComparer.OrdinalIgnoreCase);
+        _pointLocations.Clear();
+
+        foreach (var (_, route) in _routes) route.Cancellation?.Cancel();
+        _routes.Clear();
+        _pathPlayer = null;
+        _pathFinder = null;
+        _nextEntityCheck = 0;
     }
 
-    /// <summary>Objects already loaded when an object-bound point is added or edited.</summary>
-    private void CollectEntityPositions(CustomPoint point)
+    private static bool MatchesBinding(string key, string name) =>
+        IsMask(key) ? Mask(key).IsMatch(name) : string.Equals(key, name, StringComparison.OrdinalIgnoreCase);
+
+    private bool RememberEntityPosition(Entity entity, string path)
     {
-        var regex = Mask(point.Key);
-        foreach (var entity in GameController.Entities.ToList())
+        if (entity.GetComponent<Positioned>() is not { } positioned) return false;
+        var cell = positioned.GridPosNum.Truncate();
+        if (!_entityCells.TryGetValue(path, out var positions))
+            _entityCells[path] = positions = new Dictionary<Vector2i, Entity>();
+        if (positions.TryGetValue(cell, out var previous) && Equals(previous, entity)) return false;
+        positions[cell] = entity;
+        return true;
+    }
+
+    private void CollectEntityPositions(CustomPoint[] points)
+    {
+        foreach (var entity in GameController.Entities.ToArray())
         {
-            if (entity.GetComponent<Positioned>() is not { } positioned || string.IsNullOrEmpty(entity.Path)) continue;
-            if (regex.IsMatch(entity.Path)) RememberEntityPosition(entity.Path, positioned.GridPosNum.Truncate());
+            var path = entity.Path;
+            if (string.IsNullOrEmpty(path) || !points.Any(p => MatchesBinding(p.Key, path))) continue;
+            RememberEntityPosition(entity, path);
         }
     }
 
     public override void EntityAdded(Entity entity)
     {
-        // called for every object the game loads: the cheap checks go first
-        var entityPoints = _entityPoints;
-        if (entityPoints.Count == 0) return;
+        if (_entityPoints.Length == 0) return;
         var path = entity.Path;
         if (string.IsNullOrEmpty(path)) return;
-        List<CustomPoint> matches = null;
-        foreach (var (regex, point) in entityPoints)
-            if (regex.IsMatch(path)) (matches ??= []).Add(point);
-        if (matches == null) return;
 
-        var positioned = entity.GetComponent<Positioned>();
-        if (positioned == null || !RememberEntityPosition(path, positioned.GridPosNum.Truncate())) return;
-
-        foreach (var point in matches)
+        lock (_areaLock)
         {
-            var old = _pointLocations.GetValueOrDefault(point.Id);
-            if (ResolveLocations(point) is not { Length: > 0 } locations) continue;
-            var target = new PointLocations { Point = point, Locations = locations };
-            _pointLocations[point.Id] = target;
-            foreach (var stale in (old?.Locations ?? []).Except(locations))
-            {
-                RemoveRoute(stale);
-                _hadRoute.TryRemove(stale, out _);
-            }
-
-            foreach (var location in locations.Except(old?.Locations ?? []))
-                AddRoute(location, target, entity);
+            var matches = _entityPoints.Where(p => MatchesBinding(p.Key, path)).ToArray();
+            if (matches.Length == 0 || !RememberEntityPosition(entity, path)) return;
+            foreach (var point in matches) RefreshLocations(point);
         }
     }
 
-    /// <summary>Where the point is in the current layout, or null if its binding is not here.</summary>
-    private Vector2[] ResolveLocations(CustomPoint point)
-    {
-        if (!point.IsBound) return [SnapToWalkable(new Vector2(point.X, point.Y))];
-        var cells = BindingCells(point.Bind, point.Key);
-        return cells.Count == 0 ? null : Cluster(cells, Math.Max(1, point.Count));
-    }
-
-    /// <summary>All grid cells matching a binding in the current zone.</summary>
-    private IReadOnlyCollection<Vector2i> BindingCells(BindKind kind, string key)
+    private static IEnumerable<T> FindBindings<T>(Dictionary<string, T> index, string key)
     {
         if (string.IsNullOrEmpty(key)) return [];
+        if (!IsMask(key)) return index.TryGetValue(key, out var value) ? [value] : [];
         var regex = Mask(key);
+        return index.Where(pair => regex.IsMatch(pair.Key)).Select(pair => pair.Value);
+    }
+
+    private IReadOnlyCollection<Vector2i> BindingCells(BindKind kind, string key)
+    {
         if (kind == BindKind.Room)
+            return FindBindings(_rooms, key).SelectMany(rooms => rooms).Select(r => r.Centre).Distinct().ToArray();
+        if (kind == BindKind.Tile)
+            return FindBindings(_tiles, key).SelectMany(cells => cells).Distinct().ToArray();
+
+        lock (_areaLock)
+            return FindBindings(_entityCells, key).SelectMany(cells => cells.Keys).Distinct().ToArray();
+    }
+
+    private void RefreshLocations(CustomPoint point)
+    {
+        var old = _pointLocations.GetValueOrDefault(point.Id)?.Locations ?? [];
+        var entities = point.IsBound && point.Bind == BindKind.Entity
+            ? FindBindings(_entityCells, point.Key).SelectMany(matches => matches).ToArray()
+            : [];
+        Vector2[] locations;
+        if (!point.IsBound)
+            locations = [SnapToWalkable(new Vector2(point.X, point.Y))];
+        else
         {
-            // a room locates the point by the room centres
-            return _rooms
-                .Where(x => regex.IsMatch(x.Key))
-                .SelectMany(x => x.Value)
-                .Select(r => new Vector2i((r.MinX + r.MaxX) / 2, (r.MinY + r.MaxY) / 2))
-                .ToList();
+            var cells = point.Bind == BindKind.Entity
+                ? entities.Select(pair => pair.Key).Distinct().ToArray()
+                : BindingCells(point.Bind, point.Key);
+            locations = cells.Count == 0 ? [] : Cluster(cells, point.Count);
         }
 
-        return _zoneCells.Where(x => regex.IsMatch(x.Key)).SelectMany(x => x.Value).Distinct().ToList();
+        if (locations.Length > 0)
+            _pointLocations[point.Id] = new PointLocations { Point = point, Locations = locations };
+        else
+            _pointLocations.TryRemove(point.Id, out _);
+
+        foreach (var location in old.Except(locations)) RemoveRoute(new MarkerKey(point.Id, location));
+        foreach (var location in locations)
+        {
+            var key = new MarkerKey(point.Id, location);
+            var cell = location.Truncate();
+            var entity = entities.Length == 1 ? entities[0].Value : entities.FirstOrDefault(p => p.Key == cell).Value;
+            AddRoute(key, point, entity);
+        }
     }
 
     private Vector2[] Cluster(IReadOnlyCollection<Vector2i> cells, int expectedCount)
     {
-        var tileList = cells.ToList();
-        var clusterIndexes = KMeans.Cluster(tileList.Select(x => new Vector2d(x.X, x.Y)).ToArray(), expectedCount);
-        var result = new List<Vector2>();
-        foreach (var group in tileList.Zip(clusterIndexes).GroupBy(x => x.Second))
+        var tiles = cells.OrderBy(tile => tile.Y).ThenBy(tile => tile.X).ToArray();
+        var indexes = KMeans.Cluster(tiles.Select(tile => new Vector2d(tile.X, tile.Y)).ToArray(), expectedCount);
+        var result = new HashSet<Vector2>();
+        foreach (var group in tiles.Zip(indexes).GroupBy(x => x.Second))
         {
-            // weighted centroid that prefers walkable tiles, then snap to the closest walkable one
-            var v = new Vector2();
-            var count = 0;
+            var sum = Vector2.Zero;
+            var weight = 0;
             foreach (var (tile, _) in group)
             {
-                var mult = IsGridWalkable(tile) ? 100 : 1;
-                v += new Vector2(tile.X, tile.Y) * mult;
-                count += mult;
+                var count = IsGridWalkable(tile) ? 100 : 1;
+                sum += new Vector2(tile.X, tile.Y) * count;
+                weight += count;
             }
 
-            v /= count;
-            var centroid = v;
-            var replacement = group.Select(x => x.First)
-                .Where(IsGridWalkable)
-                .OrderBy(x => (new Vector2(x.X, x.Y) - centroid).LengthSquared())
-                .Select(x => (Vector2i?)x)
-                .FirstOrDefault();
-            if (replacement is { } r)
-                v = new Vector2(r.X, r.Y);
-
-            if (!IsGridWalkable(v.Truncate()) &&
-                GetAllNeighborTiles(v.Truncate()).Take(20000).Where(IsGridWalkable).Select(x => (Vector2i?)x).FirstOrDefault() is { } walkable)
-                v = new Vector2(walkable.X, walkable.Y);
-
-            result.Add(v);
+            var centre = sum / weight;
+            var closest = group.Select(x => x.First).Where(IsGridWalkable)
+                .Select(tile => (Vector2i?)tile)
+                .MinBy(tile => Vector2.DistanceSquared(new Vector2(tile.Value.X, tile.Value.Y), centre));
+            result.Add(closest is { } cell ? new Vector2(cell.X, cell.Y) : SnapToWalkable(centre));
         }
 
-        return result.Distinct().ToArray();
+        return result.ToArray();
     }
 
     private bool IsGridWalkable(Vector2i tile)
     {
-        var data = _processedTerrainData;
-        if (data == null || tile.Y < 0 || tile.Y >= data.Length || tile.X < 0 || tile.X >= data[tile.Y].Length) return false;
-        return data[tile.Y][tile.X] is 5 or 4;
+        var terrain = _processedTerrainData;
+        return terrain != null && (uint)tile.Y < (uint)terrain.Length &&
+               terrain[tile.Y] is { } row && (uint)tile.X < (uint)row.Length && row[tile.X] is 4 or 5;
     }
 
-    private IEnumerable<Vector2i> GetAllNeighborTiles(Vector2i start)
+    /// <summary>Each in-bounds cell on the expanding square is visited once.</summary>
+    private static IEnumerable<Vector2i> GetNeighborTiles(Vector2i start, Vector2i dims)
     {
-        var maxX = _areaDimensions.Value.X - 1;
-        var maxY = _areaDimensions.Value.Y - 1;
-        for (var range = 1; ; range++)
+        var maxRadius = Math.Max(Math.Max(start.X, dims.X - 1 - start.X), Math.Max(start.Y, dims.Y - 1 - start.Y));
+        for (var radius = 1; radius <= maxRadius; radius++)
         {
-            var xStart = Math.Max(0, start.X - range);
-            var yStart = Math.Max(0, start.Y - range);
-            var xEnd = Math.Min(maxX, start.X + range);
-            var yEnd = Math.Min(maxY, start.Y + range);
-            for (var x = xStart; x <= xEnd; x++)
+            var left = start.X - radius;
+            var right = start.X + radius;
+            var top = start.Y - radius;
+            var bottom = start.Y + radius;
+            for (var x = Math.Max(0, left); x <= Math.Min(dims.X - 1, right); x++)
             {
-                yield return new Vector2i(x, yStart);
-                yield return new Vector2i(x, yEnd);
+                if (top >= 0) yield return new Vector2i(x, top);
+                if (bottom < dims.Y) yield return new Vector2i(x, bottom);
             }
 
-            for (var y = yStart + 1; y <= yEnd - 1; y++)
+            for (var y = Math.Max(0, top + 1); y < Math.Min(dims.Y, bottom); y++)
             {
-                yield return new Vector2i(xStart, y);
-                yield return new Vector2i(xEnd, y);
+                if (left >= 0) yield return new Vector2i(left, y);
+                if (right < dims.X) yield return new Vector2i(right, y);
             }
-
-            if (xStart == 0 && yStart == 0 && xEnd == maxX && yEnd == maxY) yield break;
         }
     }
 
-    private void RemoveRoute(Vector2 target)
+    private Vector2 SnapToWalkable(Vector2 grid)
     {
-        if (_routeCts.TryRemove(target, out var cts)) cts.Cancel();
-        _routes.TryRemove(target, out _);
-        _requestedRoutes.TryRemove(target, out _);
-    }
-
-    private void StartPathFinding()
-    {
-        _pathFinder = new PathFinder(_processedTerrainData, [1, 2, 3, 4, 5]);
-        foreach (var target in _pointLocations.Values)
-        foreach (var location in target.Locations)
-            AddRoute(location, target, null);
-    }
-
-    private void StopPathFinding()
-    {
-        _findPathsCts.Cancel();
-        _findPathsCts = new CancellationTokenSource();
-        _routes = new ConcurrentDictionary<Vector2, RouteState>();
-        _requestedRoutes = new ConcurrentDictionary<Vector2, byte>();
-        _routeCts = new ConcurrentDictionary<Vector2, CancellationTokenSource>();
-        _pathFinder = null;
-    }
-
-    private void AddRoute(Vector2 target, PointLocations pointLocations, Entity entity)
-    {
-        var pf = _pathFinder;
-        var point = pointLocations.Point;
-        if (pf == null || !point.Enabled || !_requestedRoutes.TryAdd(target, 0)) return;
-
-        var routes = _routes;
-        // per-route token so a single route (e.g. a deleted point) can be stopped
-        var cts = CancellationTokenSource.CreateLinkedTokenSource(_findPathsCts.Token);
-        _routeCts[target] = cts;
-        var token = cts.Token;
-        if (entity != null && point.Bind == BindKind.Entity)
+        var dims = _areaDimensions.Value;
+        var cell = new Vector2i((int)Math.Clamp(grid.X, 0, dims.X - 1), (int)Math.Clamp(grid.Y, 0, dims.Y - 1));
+        if (!IsGridWalkable(cell))
         {
-            _ = Task.Run(async () =>
+            foreach (var nearby in GetNeighborTiles(cell, dims).Take(20000))
             {
-                // drop the route once the chest/entity is gone
-                while (entity.IsValid && entity.GetComponent<Chest>()?.IsOpened != true)
-                    await Task.Delay(100, token);
-                await cts.CancelAsync();
-                routes.TryRemove(target, out _);
-            }, token);
+                if (!IsGridWalkable(nearby)) continue;
+                cell = nearby;
+                break;
+            }
         }
 
-        var state = new RouteState { NameSource = () => point.Name, Color = () => point.Color };
-        _ = Task.Run(() => FindPath(pf, target, path =>
+        return new Vector2(cell.X, cell.Y);
+    }
+
+    private void RemoveRoute(MarkerKey key)
+    {
+        if (_routes.TryRemove(key, out var route)) route.Cancellation?.Cancel();
+        _markerSeenAt.TryRemove(key, out _);
+        _markerOffsets.TryRemove(key, out _);
+        _labelLifts.TryRemove(key, out _);
+    }
+
+    private void AddRoute(MarkerKey key, CustomPoint point, Entity entity)
+    {
+        if (_routes.TryGetValue(key, out var existing))
         {
-            // a route stopped meanwhile (point deleted or moved) must not come back
-            if (path == null || token.IsCancellationRequested) return;
-            state.Path = path;
-            if (float.IsNaN(state.CreatedAt))
+            if (!float.IsNaN(existing.CompletedAt) && (entity == null || !IsEntityDone(entity)))
+                RemoveRoute(key);
+            else
             {
-                state.CreatedAt = Anim.Now;
-                routes.TryAdd(target, state);
+                existing.WatchedEntity = entity;
+                return;
             }
-        }, token), token);
+        }
+
+        var route = new RouteState { NameSource = () => point.Name, Color = () => point.Color, WatchedEntity = entity };
+        _routes[key] = route;
+        if (entity != null && IsEntityDone(entity))
+        {
+            route.CompletedAt = float.NegativeInfinity;
+            return;
+        }
+
+        var finder = _pathFinder ??= new PathFinder(_processedTerrainData, _areaDimensions.Value);
+        var field = finder.OpenField(key.Location.Truncate());
+        var cancellation = new CancellationTokenSource();
+        route.Cancellation = cancellation;
+        _ = Task.Run(() => RunRoute(route, finder, field, cancellation));
     }
 
-    private async Task WaitUntilPluginEnabled(CancellationToken cancellationToken)
+    private static bool IsEntityDone(Entity entity) => !entity.IsValid || entity.GetComponent<Chest>()?.IsOpened == true;
+
+    /// <summary>Reads the player once per frame and checks tracked objects even when the map is closed.</summary>
+    private void UpdateRoutes(Vector2i player, float now)
     {
-        while (!Settings.Enable)
-            await Task.Delay(TimeSpan.FromSeconds(1), cancellationToken);
+        if (_pathPlayer is not { } previous || previous.Cell != player) _pathPlayer = new PlayerCell(player);
+        if (now < _nextEntityCheck || _entityPoints.Length == 0) return;
+        _nextEntityCheck = now + 0.1f;
+
+        lock (_areaLock)
+        {
+            foreach (var (_, route) in _routes)
+            {
+                if (!float.IsNaN(route.CompletedAt) || route.WatchedEntity is not { } entity || !IsEntityDone(entity)) continue;
+                route.Cancellation?.Cancel();
+                lock (route)
+                {
+                    route.CompletedAt = now;
+                    route.Path = null;
+                }
+            }
+        }
     }
 
-    /// <summary>
-    /// Flooding the map for a point is the heavy part (time and memory grow with the zone), so only a few run at once;
-    /// the other points of a big zone wait their turn instead of all starting together.
-    /// </summary>
-    private static readonly SemaphoreSlim MapScans = new(Math.Max(2, Environment.ProcessorCount / 2));
-
-    /// <summary>The player's cell, or null while there is no player (loading screen).</summary>
-    private Vector2i? PlayerCell()
+    private async Task RunRoute(RouteState route, PathFinder finder, PathFinder.Field field, CancellationTokenSource cancellation)
     {
-        var player = GameController.Game.IngameState?.Data?.LocalPlayer;
-        if (player == null) return null;
-        var pos = player.PosNum;
-        return new Vector2i((int)(pos.X * PoeMapExtension.WorldToGridConversion), (int)(pos.Y * PoeMapExtension.WorldToGridConversion));
-    }
-
-    /// <summary>Runs for as long as the route lives: the first path as soon as it is found, then a new one whenever the player enters another cell.</summary>
-    private async Task FindPath(PathFinder pf, Vector2 point, Action<List<Vector2i>> callback, CancellationToken cancellationToken)
-    {
-        var targetCell = point.Truncate();
-        Vector2i? playerCell;
-        while ((playerCell = PlayerCell()) == null)
-            await Task.Delay(100, cancellationToken);
-
-        var reported = false;
-        await MapScans.WaitAsync(cancellationToken);
+        var token = cancellation.Token;
         try
         {
-            foreach (var partial in pf.RunFirstScan(playerCell.Value, targetCell))
+            PlayerCell start;
+            while ((start = _pathPlayer) == null || !Settings.Enable)
+                await Task.Delay(100, token);
+
+            await field.Scan.WaitAsync(token);
+            try
             {
-                await WaitUntilPluginEnabled(cancellationToken);
-                if (cancellationToken.IsCancellationRequested) return;
-                if (partial.Count == 0) continue;
-                callback(partial);
-                reported = true;
+                if (field.Steps == null)
+                {
+                    await MapScans.WaitAsync(token);
+                    try
+                    {
+                        foreach (var partial in finder.Build(field, start.Cell, token)) Publish(partial);
+                    }
+                    finally
+                    {
+                        MapScans.Release();
+                    }
+                }
             }
+            finally
+            {
+                field.Scan.Release();
+            }
+
+            if (field.Steps.Length == 0) return;
+            var cell = _pathPlayer ?? start;
+            if (cell != start || route.Path == null) Publish(finder.FindPath(field, cell.Cell));
+            while (true)
+            {
+                await Task.Delay(30, token);
+                var next = _pathPlayer;
+                if (next == null || next == cell || !Settings.Enable) continue;
+                cell = next;
+                Publish(finder.FindPath(field, cell.Cell));
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            DebugWindow.LogError($"i16xaNe.Radar: route to {field.Target} failed: {ex}");
         }
         finally
         {
-            MapScans.Release();
+            finder.CloseField(field);
+            lock (_areaLock)
+            {
+                route.Cancellation = null;
+                cancellation.Dispose();
+            }
         }
 
-        // the map was already flooded for this spot (a point switched back on, two points on one spot): no path came from the scan
-        if (!reported) callback(pf.FindPath(playerCell.Value, targetCell));
-
-        while (!cancellationToken.IsCancellationRequested)
+        void Publish(List<Vector2i> path)
         {
-            await WaitUntilPluginEnabled(cancellationToken);
-            // the path only changes when the player enters another cell
-            var cell = PlayerCell();
-            if (cell == null || cell.Value == playerCell.Value)
+            lock (route)
             {
-                await Task.Delay(30, cancellationToken);
-                continue;
+                if (token.IsCancellationRequested) return;
+                if (path != null && float.IsNaN(route.CreatedAt)) route.CreatedAt = Anim.Now;
+                route.Path = path;
             }
-
-            playerCell = cell;
-            callback(pf.FindPath(cell.Value, targetCell));
         }
     }
 }

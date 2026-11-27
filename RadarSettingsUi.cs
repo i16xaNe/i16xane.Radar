@@ -30,8 +30,8 @@ public partial class I16xaNeRadar
 
     public override void DrawSettings()
     {
-        Loc.En = Settings.Language == 1;
         SyncPointsLanguage();
+        Loc.En = PointsEnglish;
 
         var avail = ImGui.GetContentRegionAvail();
         var width = Math.Max(640f, avail.X);
@@ -124,10 +124,11 @@ public partial class I16xaNeRadar
         dl.AddLine(o + new Vector2(0, 86), o + new Vector2(SidebarWidth, 86), Menu.U32(Menu.Separator));
 
         var y = 104f;
+        var step = MathF.Min(54, (height - y - 126) / 7);
         foreach (var (section, label) in Sections)
         {
             var min = o + new Vector2(14, y);
-            var size = new Vector2(SidebarWidth - 28, 48);
+            var size = new Vector2(SidebarWidth - 28, step - 6);
             ImGui.SetCursorScreenPos(min);
             if (ImGui.InvisibleButton($"##sec{section}", size))
             {
@@ -148,7 +149,7 @@ public partial class I16xaNeRadar
             var ts = Menu.Measure(label, 1.1f);
             Menu.Text2(dl, label, new Vector2(min.X + 36, cy - ts.Y / 2), 1.1f, on ? Menu.Gold : hovered ? Menu.Text : Menu.TextSoft);
             if (hovered && !on) ImGui.SetMouseCursor(ImGuiMouseCursor.Hand);
-            y += 54;
+            y += step;
         }
 
         // bottom: language and a short summary
@@ -177,10 +178,20 @@ public partial class I16xaNeRadar
     private void DrawLanguageSwitch()
     {
         var size = new Vector2(64, 28);
-        if (LanguageButton("RU", false, Settings.Language != 1, size)) Settings.Language = 0;
+        var changed = false;
+        if (LanguageButton("RU", false, !PointsEnglish, size))
+        {
+            Settings.Language = 0;
+            changed = true;
+        }
         ImGui.SameLine(0, 8);
-        if (LanguageButton("EN", true, Settings.Language == 1, size)) Settings.Language = 1;
-        Loc.En = Settings.Language == 1;
+        if (LanguageButton("EN", true, PointsEnglish, size))
+        {
+            Settings.Language = 1;
+            changed = true;
+        }
+        if (changed) SyncPointsLanguage();
+        Loc.En = PointsEnglish;
     }
 
     /// <summary>Flag + language code in the segmented style; returns true when a not selected language is clicked.</summary>
@@ -280,7 +291,7 @@ public partial class I16xaNeRadar
         var color = hovered ? Menu.GoldHover : Menu.Gold;
         var dl = ImGui.GetWindowDrawList();
         Menu.Text2(dl, label, pos, 1.08f, color);
-        Menu.Arrow(dl, new Vector2(pos.X + ts.X + 13, pos.Y + ts.Y / 2), ts.Y * 0.5f, color, _showAll ? 'l' : 'r');
+        Menu.Arrow(dl, new Vector2(pos.X + ts.X + 13, pos.Y + ts.Y / 2), ts.Y * 0.5f, color, _showAll);
         if (hovered) ImGui.SetMouseCursor(ImGuiMouseCursor.Hand);
         ImGui.Dummy(new Vector2(1, 8));
     }

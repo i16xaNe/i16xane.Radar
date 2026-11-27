@@ -21,9 +21,12 @@ public partial class I16xaNeRadar
 
     private readonly OutlineCache _previewOutlineCache = new();
     private int[][] _previewTerrain;
-    private float[][] _previewHeights;
     private OutlineParams? _previewOutlineBuilt;
-    private List<RouteState> _previewLegend;
+    private LegendEntry[] _previewLegend;
+    private bool _previewLegendEnglish;
+    private int _previewRounding = -1;
+    private List<PathPoint> _previewSamplesA;
+    private List<PathPoint> _previewSamplesB;
 
     // the two points of the made-up level, walked from the player's room
     private static readonly Vector2 PreviewPlayer = new(22, 64);
@@ -106,12 +109,20 @@ public partial class I16xaNeRadar
             {
                 var player = ToScreen(PreviewPlayer);
                 DrawPreviewScanRing(player, width);
-                DrawPreviewPath(PreviewPathA, ToScreen, Palette[2]);
-                DrawPreviewPath(PreviewPathB, ToScreen, Palette[3]);
+                var rounding = Settings.MapPaths.Rounding.Value;
+                if (_previewRounding != rounding)
+                {
+                    _previewRounding = rounding;
+                    _previewSamplesA = SamplePreviewPath(PreviewPathA, rounding);
+                    _previewSamplesB = SamplePreviewPath(PreviewPathB, rounding);
+                }
+
+                DrawPreviewPath(_previewSamplesA, ToScreen, Palette[2]);
+                DrawPreviewPath(_previewSamplesB, ToScreen, Palette[3]);
                 Canvas.DrawCircleFilled(player, 6, new Color(255, 245, 220, 60), 16);
                 Canvas.DrawCircleFilled(player, 3.5f, new Color(255, 245, 220), 12);
-                DrawPreviewMarker(ToScreen(PreviewPathA[^1]), Palette[2], T("Туда", "Exit"), PathLength(PreviewPathA), 0.1f);
-                DrawPreviewMarker(ToScreen(PreviewPathB[^1]), Palette[3], T("Сундук", "Chest"), PathLength(PreviewPathB), 0.6f);
+                DrawPreviewMarker(ToScreen(PreviewPathA[^1]), Palette[2], T("Туда", "Exit"), _previewSamplesA[0].FromEnd, 0.1f);
+                DrawPreviewMarker(ToScreen(PreviewPathB[^1]), Palette[3], T("Сундук", "Chest"), _previewSamplesB[0].FromEnd, 0.6f);
             });
         }
         finally
@@ -131,12 +142,7 @@ public partial class I16xaNeRadar
         {
             // a few thousand cells: quick enough to rebuild right here when the style changes
             _previewTerrain ??= BuildPreviewTerrain();
-            _previewHeights ??= Enumerable.Range(0, PreviewH).Select(_ => new float[PreviewW]).ToArray();
-            foreach (var (name, image) in BuildOutlineTextures(_previewOutlineCache, _previewTerrain, _previewHeights, new Vector2i(PreviewW, PreviewH), p, PreviewSuffix))
-            {
-                using (image) Graphics.AddOrUpdateImage(name, image);
-            }
-
+            UploadTextures(BuildOutlineTextures(_previewOutlineCache, _previewTerrain, null, new Vector2i(PreviewW, PreviewH), p, PreviewSuffix));
             _previewOutlineBuilt = p;
         }
 
@@ -205,15 +211,10 @@ public partial class I16xaNeRadar
         Canvas.DrawCircle(player, radius * 0.88f, color.WithAlpha(fade * 0.3f), 1f, 64);
     }
 
-    /// <summary>A map path with the map path settings; spacing and fade are shrunk to the small scale of the preview.</summary>
-    private void DrawPreviewPath(Vector2[] corners, Func<Vector2, Vector2> toScreen, Color color)
+    private static List<PathPoint> SamplePreviewPath(Vector2[] corners, int rounding)
     {
-        var s = Settings.MapPaths;
-        if (!s.Enable) return;
-
-        const float previewScale = 0.35f;
         var total = PathLength(corners);
-        var samples = new List<PathPoint>();
+        var samples = new List<PathPoint>((int)total + corners.Length);
         var walked = 0f;
         for (var i = 1; i < corners.Length; i++)
         {
@@ -226,7 +227,16 @@ public partial class I16xaNeRadar
         }
 
         samples.Add(new PathPoint(corners[^1], 0));
-        samples = RoundCorners(samples, s.Rounding.Value);
+        return RoundCorners(samples, rounding);
+    }
+
+    /// <summary>A map path with spacing and fade adjusted for the preview scale.</summary>
+    private void DrawPreviewPath(List<PathPoint> samples, Func<Vector2, Vector2> toScreen, Color color)
+    {
+        var s = Settings.MapPaths;
+        if (!s.Enable) return;
+
+        const float previewScale = 0.35f;
         var screen = samples.Select(x => toScreen(x.Grid)).ToArray();
 
         var breathing = Settings.Animation.PathBreathing ? 0.75f + 0.25f * Anim.Wave(2.8f, color.R / 255f) : 1f;
@@ -263,27 +273,26 @@ public partial class I16xaNeRadar
             return;
         }
 
-        _previewLegend ??=
-        [
-            PreviewRoute(() => T("Туда", "Exit"), Palette[2], 42),
-            PreviewRoute(() => T("Сундук", "Chest"), Palette[3], 71),
-            PreviewRoute(() => T("Путевая точка", "Waypoint"), Palette[0], 118),
-        ];
+        if (_previewLegend == null || _previewLegendEnglish != Loc.En)
+        {
+            _previewLegendEnglish = Loc.En;
+            _previewLegend =
+            [
+                PreviewEntry(T("Туда", "Exit"), Palette[2], 42),
+                PreviewEntry(T("Сундук", "Chest"), Palette[3], 71),
+                PreviewEntry(T("Путевая точка", "Waypoint"), Palette[0], 118),
+            ];
+        }
 
-        var entries = _previewLegend.Take(Math.Max(1, Settings.Legend.MaxRows.Value)).ToList();
+        var count = Math.Clamp(Settings.Legend.MaxRows.Value, 1, _previewLegend.Length);
         var origin = ImGui.GetCursorScreenPos() + new Vector2(1, 2);
         var size = Vector2.Zero;
-        WithPreviewCanvas(() => size = DrawLegendPanel(entries, origin, ImGui.GetIO().DeltaTime));
+        WithPreviewCanvas(() => size = DrawLegendPanel(_previewLegend, count, origin, ImGui.GetIO().DeltaTime));
         ImGui.Dummy(size + new Vector2(2, 6));
     }
 
-    private static RouteState PreviewRoute(Func<string> name, Color color, int distance) => new()
-    {
-        NameSource = name,
-        Color = () => color,
-        Path = Enumerable.Repeat(default(Vector2i), distance).ToList(),
-        CreatedAt = 0,
-    };
+    private static LegendEntry PreviewEntry(string name, Color color, int distance) =>
+        new(new RouteState { Color = () => color, CreatedAt = 0 }, name, distance);
 
     #endregion
 }

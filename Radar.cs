@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Concurrent;
 using System.Linq;
-using System.Threading;
 using ExileCore;
 using ExileCore.PoEMemory.Components;
 using ExileCore.PoEMemory.Elements;
@@ -19,9 +18,10 @@ public partial class I16xaNeRadar : BaseSettingsPlugin<I16xaNeRadarSettings>
     private float[][] _heightData;
     private int[][] _processedTerrainData;
     private Vector2i? _areaDimensions;
+    private volatile bool _closed;
+    private float _nextAreaScanAt;
     private SharpDX.RectangleF _rect;
-    private bool _animateNextTexture;
-    private readonly ConcurrentDictionary<Vector2, float> _markerSeenAt = new();
+    private readonly ConcurrentDictionary<MarkerKey, float> _markerSeenAt = new();
 
     // frame timing and render-thread animation state
     private float _lastFrameAt = float.NaN;
@@ -46,57 +46,71 @@ public partial class I16xaNeRadar : BaseSettingsPlugin<I16xaNeRadarSettings>
     private void RescanArea()
     {
         AreaChange(GameController.Area.CurrentArea);
-        // objects already loaded will not be reported again
-        foreach (var (_, point) in _entityPoints.ToList()) RegisterPoint(point, true);
     }
 
     public override void AreaChange(AreaInstance area)
     {
         if (_customDirty) SaveCustomPoints();
-        _editor = null;
-        StopPathFinding();
-        _markerSeenAt.Clear();
-        _hadRoute.Clear();
-        _resetMarkerLayout = true;
-        _vanishing.Clear();
-        if (!GameController.Game.IsInGameState && !GameController.Game.IsEscapeState) return;
-
-        try
+        lock (_areaLock)
         {
-            var data = GameController.IngameState.Data;
-            _heightData = data.RawTerrainHeightData;
-            _areaDimensions = data.AreaDimensions;
-            _processedTerrainData = Settings.Scan.ClearTriggerableBlockades ? data.GetClearedPathfindingData() : data.RawPathfindingData;
-
-            Interlocked.Increment(ref _areaGeneration);
-            _animateNextTexture = true;
-            QueueOutlineTexture(immediate: true);
-            ScanArea();
-            StartPathFinding();
+            if (_closed) return;
+            _editor = null;
+            ClearLocations();
+            InvalidateOutline();
+            _heightData = null;
+            _processedTerrainData = null;
+            _areaDimensions = null;
+            _markerSeenAt.Clear();
+            _markerOffsets.Clear();
+            _labelLifts.Clear();
+            _lastVisibleMap = VisibleSubMap.None;
+            _nextAreaScanAt = 0;
+            if (GameController.Game.IsInGameState || GameController.Game.IsEscapeState) TryScanArea(Anim.Now);
         }
-        catch (Exception ex)
+    }
+
+    private void TryScanArea(float now)
+    {
+        lock (_areaLock)
         {
-            DebugWindow.LogError($"i16xaNe.Radar: area scan failed: {ex}");
+            if (_closed || _areaDimensions != null || now < _nextAreaScanAt) return;
+            _nextAreaScanAt = now + 0.5f;
+            try
+            {
+                var data = GameController.IngameState.Data;
+                var terrain = Settings.Scan.ClearTriggerableBlockades ? data.GetClearedPathfindingData() : data.RawPathfindingData;
+                if (terrain is not { Length: > 0 } || data.AreaDimensions is not { X: > 0, Y: > 0 } dimensions) return;
+                _heightData = data.RawTerrainHeightData;
+                _processedTerrainData = terrain;
+                _areaDimensions = dimensions;
+                ScanArea();
+                QueueOutlineTexture(immediate: true);
+            }
+            catch (Exception ex)
+            {
+                ClearLocations();
+                _heightData = null;
+                _processedTerrainData = null;
+                _areaDimensions = null;
+                DebugWindow.LogError($"i16xaNe.Radar: area scan failed: {ex}");
+            }
         }
     }
 
     private Vector2 GetPlayerGrid()
     {
-        var pos = GameController.Game.IngameState.Data.LocalPlayer.PosNum;
-        return new Vector2(pos.X * PoeMapExtension.WorldToGridConversion, pos.Y * PoeMapExtension.WorldToGridConversion);
+        return ToPlayerGrid(GameController.Game.IngameState.Data.LocalPlayer.PosNum);
     }
 
-    private SubMap GetVisibleSubMap()
+    private static Vector2 ToPlayerGrid(System.Numerics.Vector3 pos)
     {
-        var map = GameController.Game.IngameState.IngameUi.Map;
-        return map.VisibleSubMap == VisibleSubMap.Small ? map.SmallMiniMap : map.LargeMap.AsObject<SubMap>();
+        return new Vector2(pos.X * PoeMapExtension.WorldToGridConversion, pos.Y * PoeMapExtension.WorldToGridConversion);
     }
 
     private float HeightAt(int x, int y)
     {
         var h = _heightData;
-        if (h == null || y < 0 || y >= h.Length || x < 0 || x >= h[y].Length) return 0;
-        return h[y][x];
+        return h != null && (uint)y < (uint)h.Length && h[y] is { } row && (uint)x < (uint)row.Length ? row[x] : 0;
     }
 
     /// <summary>
@@ -137,7 +151,7 @@ public partial class I16xaNeRadar : BaseSettingsPlugin<I16xaNeRadarSettings>
         }
     }
 
-    private MapProjection BuildProjection()
+    private MapProjection BuildProjection(Vector2 playerGrid, SubMap subMap, VisibleSubMap visibleMap)
     {
         var player = GameController.Game.IngameState.Data.LocalPlayer;
         var render = player?.GetComponent<Render>();
@@ -145,9 +159,7 @@ public partial class I16xaNeRadar : BaseSettingsPlugin<I16xaNeRadarSettings>
         if (render == null || positioned == null) return null;
 
         var data = GameController.IngameState.Data;
-        var subMap = GetVisibleSubMap();
-        var playerGrid = GetPlayerGrid();
-        var playerScreen = Graphics.GridToMap(playerGrid, new Vector2(positioned.GridX, positioned.GridY), VisibleSubMap.Any);
+        var playerScreen = Graphics.GridToMap(playerGrid, new Vector2(positioned.GridX, positioned.GridY), visibleMap);
         var scale = Settings.Display.CustomScale.Value;
         var zero = data.TranslateGridDeltaToMapDelta(subMap, Vector2.Zero, 0);
         const float zProbe = 100f;
@@ -165,18 +177,29 @@ public partial class I16xaNeRadar : BaseSettingsPlugin<I16xaNeRadarSettings>
 
     public override void Render()
     {
-        Loc.En = Settings.Language == 1;
-        SyncPointsLanguage();
+        if (_closed) return;
         // before the early returns below: points edited from the menu are saved in towns and behind panels too
+        SyncPointsLanguage();
+        Loc.En = PointsEnglish;
         FlushCustomPoints();
         var now = Anim.Now;
         _dt = float.IsNaN(_lastFrameAt) ? 0 : Math.Clamp(now - _lastFrameAt, 0, 0.1f);
         _lastFrameAt = now;
 
+        if (GameController.Game.IngameState?.Data?.LocalPlayer is not { } player)
+        {
+            _pathPlayer = null;
+            return;
+        }
+
+        if (_areaDimensions == null && (GameController.Game.IsInGameState || GameController.Game.IsEscapeState)) TryScanArea(now);
+        if (_areaDimensions == null) return;
         TickOutlineBuild();
         UploadPendingTexture();
-        if (GameController.Game.IngameState.Data.LocalPlayer == null) return;
-        if (!Settings.Display.RenderInPeacefulZones && GameController.Area.CurrentArea.IsPeaceful) return;
+
+        var playerGrid = ToPlayerGrid(player.PosNum);
+        UpdateRoutes(playerGrid.Truncate(), now);
+        if (!Settings.Display.RenderInPeacefulZones && GameController.Area.CurrentArea?.IsPeaceful == true) return;
 
         var ingameUi = GameController.Game.IngameState.IngameUi;
         if (!Settings.Display.IgnoreFullscreenPanels && ingameUi.FullscreenPanels.Any(x => x.IsVisible)) return;
@@ -197,7 +220,8 @@ public partial class I16xaNeRadar : BaseSettingsPlugin<I16xaNeRadarSettings>
         _mapFade = Settings.Animation.MapOpenFade ? Anim.EaseOutCubic((now - _mapShownAt) / 0.3f) : 1f;
         _lastProjection = null;
         _markerScreen.Clear();
-        if (visibleMap != VisibleSubMap.None && BuildProjection() is { } projection)
+        if (visibleMap != VisibleSubMap.None &&
+            BuildProjection(playerGrid, largeMapVisible ? ingameUi.Map.LargeMap.AsObject<SubMap>() : ingameUi.Map.SmallMiniMap, visibleMap) is { } projection)
         {
             _lastProjection = projection;
             _offscreen.Clear();
@@ -213,7 +237,7 @@ public partial class I16xaNeRadar : BaseSettingsPlugin<I16xaNeRadarSettings>
             if (largeMapVisible) DrawOffscreenArrows();
         }
 
-        DrawWorldPaths(largeMapVisible);
+        DrawWorldPaths(largeMapVisible, playerGrid);
         DrawLegend();
         HandleCustomPointHotkey(largeMapVisible);
         DrawPointEditor();

@@ -5,11 +5,9 @@ using System.IO;
 using System.Linq;
 using System.Text.RegularExpressions;
 using ExileCore;
-using GameOffsets.Native;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Converters;
 using SharpDX;
-using Vector2 = System.Numerics.Vector2;
 
 namespace I16xaNeRadar;
 
@@ -90,6 +88,8 @@ public partial class I16xaNeRadar
     private List<CustomPoint> _customPoints = [];
     private bool _customDirty;
     private float _customDirtyAt;
+    private float _saveRetryAt;
+    private bool _defaultsImportPending;
 
     /// <summary>
     /// Every UI language has its own point list: 0 = Русский (custom_points.json, filled from
@@ -117,7 +117,12 @@ public partial class I16xaNeRadar
     private string CurrentAreaId => GameController.Area.CurrentArea?.Area?.Id ?? "";
     private uint CurrentAreaHash => GameController.IngameState.Data.CurrentAreaHash;
 
-    private static Regex Mask(string pattern) => MaskCache.GetOrAdd(pattern ?? "", p => p.ToLikeRegex());
+    private static Regex Mask(string pattern)
+    {
+        if (MaskCache.TryGetValue(pattern, out var regex)) return regex;
+        if (MaskCache.Count >= 512) MaskCache.Clear();
+        return MaskCache.GetOrAdd(pattern, p => p.ToLikeRegex());
+    }
 
     private static bool IsMask(string pattern) => pattern != null && pattern.IndexOfAny(['*', '?']) >= 0;
 
@@ -126,17 +131,22 @@ public partial class I16xaNeRadar
     /// <summary>Loads the point list of the current UI language once it differs from the loaded one.</summary>
     private void SyncPointsLanguage()
     {
-        if (Settings.Language == _pointsLanguage) return;
-        if (_customDirty) SaveCustomPoints(); // still the old language's file
+        var language = Settings.Language == 1 ? 1 : 0;
+        if (language == _pointsLanguage) return;
+        if (_customDirty && (Anim.Now < _saveRetryAt || !SaveCustomPoints())) return;
         LoadCustomPoints();
         _editor = null;
+        _confirmDeleteId = null;
+        _confirmReset = false;
         if (_areaDimensions != null && GameController.Game.IsInGameState) RescanArea();
     }
 
     private void LoadCustomPoints()
     {
         _pointsLanguage = Settings.Language == 1 ? 1 : 0;
+        _defaultsImportPending = false;
         List<CustomPoint> points = [];
+        var canImport = true;
         try
         {
             if (File.Exists(CustomPointsFile))
@@ -144,24 +154,37 @@ public partial class I16xaNeRadar
         }
         catch (Exception ex)
         {
-            // keep the broken file for the user instead of overwriting it with an empty list
+            canImport = false;
             DebugWindow.LogError($"i16xaNe.Radar: failed to load custom points: {ex.Message}");
             try { File.Copy(CustomPointsFile, CustomPointsFile + ".broken", true); } catch { /* best effort */ }
         }
 
-        // instance-only points are useless once that instance is gone; keep the file small
-        points.RemoveAll(p => p.Instance != null && DateTime.UtcNow - p.CreatedUtc > TimeSpan.FromDays(7));
+        var expiredBefore = DateTime.UtcNow.AddDays(-7);
+        points.RemoveAll(p => p == null || p.Instance != null && p.CreatedUtc < expiredBefore);
+        var ids = new HashSet<string>(StringComparer.Ordinal);
         foreach (var p in points)
         {
+            if (string.IsNullOrWhiteSpace(p.Id) || !ids.Add(p.Id))
+            {
+                p.Id = Guid.NewGuid().ToString("N");
+                ids.Add(p.Id);
+            }
+
             p.Name ??= "";
             p.Area ??= "";
             p.Count = Math.Max(1, p.Count);
+            if (!float.IsFinite(p.X) || !float.IsFinite(p.Y))
+            {
+                if (!p.IsBound) p.Enabled = false;
+                if (!float.IsFinite(p.X)) p.X = 0;
+                if (!float.IsFinite(p.Y)) p.Y = 0;
+            }
         }
 
-        var imported = ImportDefaultPoints(points);
+        _defaultsImportPending = canImport && ImportDefaultPoints(points);
         AssignMissingColors(points);
         lock (_customLock) _customPoints = points;
-        if (imported) SaveCustomPoints();
+        if (_defaultsImportPending) SaveCustomPoints();
     }
 
     /// <summary>
@@ -174,17 +197,12 @@ public partial class I16xaNeRadar
         try
         {
             var existing = points.Select(BindingIdentity).ToHashSet();
-            var added = 0;
             foreach (var point in ReadDefaultPoints())
             {
                 if (!existing.Add(BindingIdentity(point))) continue;
                 points.Add(point);
-                added++;
             }
 
-            Directory.CreateDirectory(ConfigDir);
-            File.WriteAllText(DefaultsImportedMarker, $"{DateTime.Now:O}: {added} points imported\n");
-            DebugWindow.LogMsg($"i16xaNe.Radar: added {added} points from {Path.GetFileName(DefaultPointsFile)}");
             return true;
         }
         catch (Exception ex)
@@ -198,10 +216,9 @@ public partial class I16xaNeRadar
     private List<CustomPoint> ReadDefaultPoints()
     {
         var points = JsonConvert.DeserializeObject<List<CustomPoint>>(File.ReadAllText(DefaultPointsFile)) ?? [];
+        points.RemoveAll(p => p == null || !float.IsFinite(p.X) || !float.IsFinite(p.Y));
         foreach (var point in points)
         {
-            point.Id = Guid.NewGuid().ToString("N");
-            point.CreatedUtc = DateTime.UtcNow;
             point.Count = Math.Max(1, point.Count);
             point.Name ??= point.Key ?? "";
             point.Area ??= "";
@@ -217,19 +234,23 @@ public partial class I16xaNeRadar
         {
             var points = ReadDefaultPoints();
             AssignMissingColors(points);
-            List<CustomPoint> old;
             lock (_customLock)
             {
-                old = _customPoints;
+                WritePoints(CustomPointsFile + ".before-reset", _customPoints);
+                WritePoints(CustomPointsFile, points);
                 _customPoints = points;
+                _customDirty = false;
             }
 
-            // keep the replaced list next to the file, in case the reset was a mistake
-            if (File.Exists(CustomPointsFile)) File.Copy(CustomPointsFile, CustomPointsFile + ".before-reset", true);
+            if (!File.Exists(DefaultsImportedMarker))
+            {
+                _defaultsImportPending = true;
+                SaveCustomPoints();
+            }
+
             _editor = null;
-            foreach (var point in old) UnregisterPoint(point);
-            foreach (var point in points) RefreshPoint(point);
-            SaveCustomPoints();
+            _confirmDeleteId = null;
+            if (_areaDimensions != null && GameController.Game.IsInGameState) RescanArea();
         }
         catch (Exception ex)
         {
@@ -251,21 +272,39 @@ public partial class I16xaNeRadar
         }
     }
 
-    private void SaveCustomPoints()
+    private static void WritePoints(string file, List<CustomPoint> points)
     {
-        _customDirty = false;
+        Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+        var temp = file + ".tmp";
+        File.WriteAllText(temp, JsonConvert.SerializeObject(points, PointJson));
+        File.Move(temp, file, true);
+    }
+
+    private bool SaveCustomPoints()
+    {
         try
         {
-            Directory.CreateDirectory(ConfigDir);
-            string json;
-            lock (_customLock) json = JsonConvert.SerializeObject(_customPoints, PointJson);
-            var temp = CustomPointsFile + ".tmp";
-            File.WriteAllText(temp, json);
-            File.Move(temp, CustomPointsFile, true);
+            lock (_customLock)
+            {
+                WritePoints(CustomPointsFile, _customPoints);
+                if (_defaultsImportPending)
+                {
+                    File.WriteAllText(DefaultsImportedMarker, $"{DateTime.UtcNow:O}\n");
+                    _defaultsImportPending = false;
+                }
+
+                _customDirty = false;
+                _saveRetryAt = 0;
+            }
+
+            return true;
         }
         catch (Exception ex)
         {
+            _customDirty = true;
+            _saveRetryAt = Anim.Now + 2f;
             DebugWindow.LogError($"i16xaNe.Radar: failed to save custom points: {ex.Message}");
+            return false;
         }
     }
 
@@ -278,12 +317,21 @@ public partial class I16xaNeRadar
 
     private void FlushCustomPoints()
     {
-        if (_customDirty && Anim.Now - _customDirtyAt > 1.5f) SaveCustomPoints();
+        var now = Anim.Now;
+        if (_customDirty && now >= _saveRetryAt && now - _customDirtyAt >= 1.5f) SaveCustomPoints();
     }
 
     public override void OnClose()
     {
+        lock (_areaLock)
+        {
+            _closed = true;
+            ClearLocations();
+            InvalidateOutline();
+        }
+
         if (_customDirty) SaveCustomPoints();
+        DisposeOutlineTextures();
         base.OnClose();
     }
 
@@ -309,49 +357,32 @@ public partial class I16xaNeRadar
         lock (_customLock) return _customPoints.FirstOrDefault(p => p.Id == id);
     }
 
-    /// <summary>Finds where a point is in the zone and (optionally) starts its routes.</summary>
-    private void RegisterPoint(CustomPoint point, bool startRoutes)
-    {
-        UnregisterPoint(point);
-        if (_areaDimensions == null || !point.Enabled) return;
-
-        if (point.Bind == BindKind.Entity && point.IsBound)
-        {
-            _entityPoints = [.._entityPoints, (Mask(point.Key), point)];
-            if (startRoutes) CollectEntityPositions(point);
-        }
-
-        var locations = ResolveLocations(point);
-        if (locations is not { Length: > 0 }) return;
-
-        var target = new PointLocations { Point = point, Locations = locations };
-        _pointLocations[point.Id] = target;
-        foreach (var location in locations)
-        {
-            _markerSeenAt.TryRemove(location, out _);
-            _vanishing.TryRemove(location, out _);
-            if (startRoutes) AddRoute(location, target, null);
-        }
-    }
-
     private void UnregisterPoint(CustomPoint point)
     {
-        _entityPoints = _entityPoints.Where(x => x.Point != point).ToList();
-        if (!_pointLocations.TryRemove(point.Id, out var target)) return;
-        foreach (var location in target.Locations)
+        lock (_areaLock)
         {
-            // another point may share the spot
-            if (_pointLocations.Values.Any(t => t.Locations.Contains(location))) continue;
-            RemoveRoute(location);
-            _hadRoute.TryRemove(location, out _);
+            if (Array.IndexOf(_entityPoints, point) >= 0)
+                _entityPoints = _entityPoints.Where(p => p != point).ToArray();
+            if (!_pointLocations.TryRemove(point.Id, out var target)) return;
+            foreach (var location in target.Locations) RemoveRoute(new MarkerKey(point.Id, location));
         }
     }
 
     /// <summary>Re-applies a point after it was edited: shows, moves or removes it in the current zone.</summary>
     private void RefreshPoint(CustomPoint point)
     {
-        if (GameController.Game.IsInGameState && AppliesToCurrentArea(point)) RegisterPoint(point, true);
-        else UnregisterPoint(point);
+        lock (_areaLock)
+        {
+            UnregisterPoint(point);
+            if (_areaDimensions == null || !point.Enabled || !GameController.Game.IsInGameState || !AppliesToCurrentArea(point)) return;
+            if (point.Bind == BindKind.Entity && point.IsBound)
+            {
+                _entityPoints = [.._entityPoints, point];
+                CollectEntityPositions([point]);
+            }
+
+            RefreshLocations(point);
+        }
     }
 
     private void AddPoint(CustomPoint point)
@@ -381,15 +412,6 @@ public partial class I16xaNeRadar
         int count;
         lock (_customLock) count = _customPoints.Count(p => p.Area == area && !p.IsBound);
         return $"{T("Точка", "Point")} {count + 1}";
-    }
-
-    private Vector2 SnapToWalkable(Vector2 grid)
-    {
-        var dims = _areaDimensions.Value;
-        var cell = new Vector2i(Math.Clamp((int)grid.X, 0, dims.X - 1), Math.Clamp((int)grid.Y, 0, dims.Y - 1));
-        if (!IsGridWalkable(cell) && GetAllNeighborTiles(cell).Take(20000).Where(IsGridWalkable).Select(x => (Vector2i?)x).FirstOrDefault() is { } walkable)
-            cell = walkable;
-        return new Vector2(cell.X, cell.Y);
     }
 
     #endregion

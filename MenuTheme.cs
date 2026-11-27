@@ -78,8 +78,17 @@ internal static class Menu
         TextDim = Mix(Bg, C(ImGuiCol.TextDisabled), MathF.Max(C(ImGuiCol.TextDisabled).W, 0.8f));
         TextSoft = Mix(Text, Bg, 0.12f);
 
-        ImGuiCol[] candidates = [ImGuiCol.CheckMark, ImGuiCol.SliderGrab, ImGuiCol.ButtonActive, ImGuiCol.HeaderActive, ImGuiCol.TabSelected, ImGuiCol.ButtonHovered];
-        var accent = candidates.Select(C).OrderByDescending(Saturation).First();
+        ReadOnlySpan<ImGuiCol> candidates = [ImGuiCol.SliderGrab, ImGuiCol.ButtonActive, ImGuiCol.HeaderActive, ImGuiCol.TabSelected, ImGuiCol.ButtonHovered];
+        var accent = C(ImGuiCol.CheckMark);
+        var saturation = Saturation(accent);
+        foreach (var candidate in candidates)
+        {
+            var colour = C(candidate);
+            var next = Saturation(colour);
+            if (next <= saturation) continue;
+            accent = colour;
+            saturation = next;
+        }
         accent = Alpha(accent, 1f);
         // keep the accent readable on the background
         if (MathF.Abs(Luma(accent) - Luma(Bg)) < 0.3f) accent = Luma(Bg) < 0.5f ? Mix(accent, Rgb(255, 255, 255), 0.35f) : Mix(accent, Rgb(0, 0, 0), 0.35f);
@@ -170,8 +179,8 @@ internal static class Menu
 
     public static Vector2 Measure(string text, float scale = 1f) => ImGui.CalcTextSize(text) * scale;
 
-    /// <summary>Small caps: capitals at full size, the rest as smaller capitals on the same baseline. Returns the width.</summary>
-    public static float SmallCaps(ImDrawListPtr dl, string text, Vector2 pos, float scale, Vector4 color)
+    /// <summary>Small caps: capitals at full size, the rest as smaller capitals on the same baseline.</summary>
+    public static void SmallCaps(ImDrawListPtr dl, string text, Vector2 pos, float scale, Vector4 color)
     {
         var x = pos.X;
         var full = scale;
@@ -186,7 +195,6 @@ internal static class Menu
             Text2(dl, glyph, new Vector2(x, pos.Y + (fullH - h) * 0.8f), s, color, true);
             x += Measure(glyph, s).X + scale * 0.6f;
         }
-        return x - pos.X;
     }
 
     /// <summary>Letter-spaced caption, e.g. "PREVIEW".</summary>
@@ -223,17 +231,13 @@ internal static class Menu
         return lines.ToArray();
     }
 
-    /// <summary>Small filled triangle pointing up / right / left (the font has no arrow glyphs).</summary>
-    public static void Arrow(ImDrawListPtr dl, Vector2 c, float size, Vector4 color, char dir)
+    /// <summary>Small horizontal triangle for the expand/collapse link.</summary>
+    public static void Arrow(ImDrawListPtr dl, Vector2 c, float size, Vector4 color, bool left)
     {
         var h = size / 2;
-        var col = U32(color);
-        switch (dir)
-        {
-            case 'u': dl.AddTriangleFilled(new Vector2(c.X - h, c.Y + h * 0.8f), new Vector2(c.X + h, c.Y + h * 0.8f), new Vector2(c.X, c.Y - h), col); break;
-            case 'l': dl.AddTriangleFilled(new Vector2(c.X + h * 0.8f, c.Y - h), new Vector2(c.X + h * 0.8f, c.Y + h), new Vector2(c.X - h, c.Y), col); break;
-            default: dl.AddTriangleFilled(new Vector2(c.X - h * 0.8f, c.Y - h), new Vector2(c.X - h * 0.8f, c.Y + h), new Vector2(c.X + h, c.Y), col); break;
-        }
+        var tipX = left ? -h : h;
+        var baseX = c.X - tipX * 0.8f;
+        dl.AddTriangleFilled(new Vector2(baseX, c.Y - h), new Vector2(baseX, c.Y + h), new Vector2(c.X + tipX, c.Y), U32(color));
     }
 
     public static void Diamond(ImDrawListPtr dl, Vector2 c, float r, Vector4 color) =>
@@ -295,31 +299,36 @@ internal static class Menu
 
     private const float SegmentPad = 20f, SegmentGap = 6f;
 
-    public static float SegmentedWidth(string[] items) =>
+    private static float SegmentedWidth(string[] items) =>
         items.Sum(i => ImGui.CalcTextSize(i).X + SegmentPad * 2) + SegmentGap * (items.Length - 1);
 
     /// <summary>Row of framed buttons, the selected one gold. Returns the clicked index, or -1.</summary>
-    public static int Segmented(string id, string[] items, int selected)
+    private static int Segmented(string id, string[] items, int selected)
     {
         var dl = ImGui.GetWindowDrawList();
         var pos = ImGui.GetCursorScreenPos();
         var clicked = -1;
         for (var i = 0; i < items.Length; i++)
         {
-            var w = ImGui.CalcTextSize(items[i]).X + SegmentPad * 2;
-            ImGui.SetCursorScreenPos(pos);
-            if (ImGui.InvisibleButton($"{id}.{i}", new Vector2(w, ControlHeight))) clicked = i;
-            var hovered = ImGui.IsItemHovered();
-            var on = i == selected;
-            var max = pos + new Vector2(w, ControlHeight);
-            dl.AddRectFilled(pos, max, U32(on ? SegmentOnBg : hovered ? SegmentHoverBg : SegmentBg), 2f);
-            dl.AddRect(pos, max, U32(on ? Gold : hovered ? GoldDim : SegmentBorder), 2f, on ? 1.5f : 1f);
-            var ts = ImGui.CalcTextSize(items[i]);
-            dl.AddText(pos + new Vector2((w - ts.X) / 2, (ControlHeight - ts.Y) / 2), U32(on ? Gold : Text), items[i]);
-            if (hovered && !on) ImGui.SetMouseCursor(ImGuiMouseCursor.Hand);
+            var textSize = ImGui.CalcTextSize(items[i]);
+            var w = textSize.X + SegmentPad * 2;
+            if (DrawSegment(dl, $"{id}.{i}", items[i], pos, textSize, i == selected)) clicked = i;
             pos.X += w + SegmentGap;
         }
         return clicked;
+    }
+
+    private static bool DrawSegment(ImDrawListPtr dl, string id, string text, Vector2 pos, Vector2 textSize, bool selected)
+    {
+        var size = new Vector2(textSize.X + SegmentPad * 2, ControlHeight);
+        ImGui.SetCursorScreenPos(pos);
+        var clicked = ImGui.InvisibleButton(id, size);
+        var hovered = ImGui.IsItemHovered();
+        dl.AddRectFilled(pos, pos + size, U32(selected ? SegmentOnBg : hovered ? SegmentHoverBg : SegmentBg), 2f);
+        dl.AddRect(pos, pos + size, U32(selected ? Gold : hovered ? GoldDim : SegmentBorder), 2f, selected ? 1.5f : 1f);
+        dl.AddText(pos + (size - textSize) / 2, U32(selected ? Gold : Text), text);
+        if (hovered && !selected) ImGui.SetMouseCursor(ImGuiMouseCursor.Hand);
+        return clicked && !selected;
     }
 
     public const float SliderWidth = 260f;
@@ -391,27 +400,38 @@ internal static class Menu
         var start = ImGui.GetCursorScreenPos();
         var w = ImGui.GetContentRegionAvail().X;
 
-        var ts = ImGui.CalcTextSize(label);
-        var labelPos = new Vector2(start.X, start.Y + (RowHeight - ts.Y) / 2);
-        Text2(dl, label, labelPos, 1.08f, enabled ? Text : TextDim);
-        if (!string.IsNullOrEmpty(help))
+        var ts = Measure(label, 1.08f);
+        var labelWidth = ts.X + (string.IsNullOrEmpty(help) ? 0 : 24);
+        var stacked = labelWidth + controlSize.X + 8 > w;
+        var labelY = start.Y + (stacked ? 10 : (RowHeight - ts.Y) / 2);
+        DrawRowLabel(dl, label, help, new Vector2(start.X, labelY), ts, enabled);
+
+        var controlY = stacked ? labelY + ts.Y + 8 : start.Y + (RowHeight - controlSize.Y) / 2;
+        var bottom = stacked ? controlY + controlSize.Y + 8 : start.Y + RowHeight;
+        ImGui.SetCursorScreenPos(new Vector2(start.X + MathF.Max(0, w - controlSize.X), controlY));
+        if (!enabled) ImGui.BeginDisabled();
+        try
         {
-            var lw = Measure(label, 1.08f).X;
-            var c = new Vector2(labelPos.X + lw + 13, start.Y + RowHeight / 2);
-            dl.AddCircle(c, 7f, U32(GoldDim), 16, 1f);
-            var q = ImGui.CalcTextSize("?") * 0.85f;
-            Text2(dl, "?", c - q / 2, 0.85f, GoldDim);
-            if (ImGui.IsMouseHoveringRect(labelPos, new Vector2(c.X + 8, labelPos.Y + ts.Y + 2))) Tip(help);
+            control();
+        }
+        finally
+        {
+            if (!enabled) ImGui.EndDisabled();
         }
 
-        ImGui.SetCursorScreenPos(new Vector2(start.X + w - controlSize.X, start.Y + (RowHeight - controlSize.Y) / 2));
-        if (!enabled) ImGui.BeginDisabled();
-        control();
-        if (!enabled) ImGui.EndDisabled();
-
-        dl.AddLine(new Vector2(start.X, start.Y + RowHeight), new Vector2(start.X + w, start.Y + RowHeight), U32(Separator), 1f);
-        ImGui.SetCursorScreenPos(new Vector2(start.X, start.Y + RowHeight + 1));
+        dl.AddLine(new Vector2(start.X, bottom), new Vector2(start.X + w, bottom), U32(Separator), 1f);
+        ImGui.SetCursorScreenPos(new Vector2(start.X, bottom + 1));
         ImGui.Dummy(new Vector2(w, 1));
+    }
+
+    private static void DrawRowLabel(ImDrawListPtr dl, string label, string help, Vector2 pos, Vector2 size, bool enabled)
+    {
+        Text2(dl, label, pos, 1.08f, enabled ? Text : TextDim);
+        if (string.IsNullOrEmpty(help)) return;
+        var center = pos + new Vector2(size.X + 13, size.Y / 2);
+        dl.AddCircle(center, 7f, U32(GoldDim), 16, 1f);
+        Text2(dl, "?", center - Measure("?", 0.85f) / 2, 0.85f, GoldDim);
+        if (ImGui.IsMouseHoveringRect(pos, new Vector2(center.X + 8, pos.Y + size.Y + 2))) Tip(help);
     }
 
     // the rows return true when the value was changed in this frame
@@ -514,17 +534,7 @@ internal static class Menu
         var dl = ImGui.GetWindowDrawList();
         var start = ImGui.GetCursorScreenPos();
         var labelPos = new Vector2(start.X, start.Y + 16);
-        Text2(dl, label, labelPos, 1.08f, enabled ? Text : TextDim);
-        if (!string.IsNullOrEmpty(help))
-        {
-            var lw = Measure(label, 1.08f).X;
-            var ts = ImGui.CalcTextSize(label);
-            var c = new Vector2(labelPos.X + lw + 13, labelPos.Y + ts.Y / 2);
-            dl.AddCircle(c, 7f, U32(GoldDim), 16, 1f);
-            var q = ImGui.CalcTextSize("?") * 0.85f;
-            Text2(dl, "?", c - q / 2, 0.85f, GoldDim);
-            if (ImGui.IsMouseHoveringRect(labelPos, new Vector2(c.X + 8, labelPos.Y + ts.Y + 2))) Tip(help);
-        }
+        DrawRowLabel(dl, label, help, labelPos, Measure(label, 1.08f), enabled);
 
         if (!enabled) ImGui.BeginDisabled();
         var clicked = -1;
@@ -532,24 +542,15 @@ internal static class Menu
         var y = labelPos.Y + ImGui.GetTextLineHeight() + 14;
         for (var i = 0; i < items.Length; i++)
         {
-            var w = ImGui.CalcTextSize(items[i]).X + SegmentPad * 2;
+            var size = ImGui.CalcTextSize(items[i]);
+            var w = size.X + SegmentPad * 2;
             if (x > start.X && x + w > start.X + avail)
             {
                 x = start.X;
                 y += ControlHeight + SegmentGap;
             }
 
-            var pos = new Vector2(x, y);
-            ImGui.SetCursorScreenPos(pos);
-            if (ImGui.InvisibleButton($"{id}.{i}", new Vector2(w, ControlHeight))) clicked = i;
-            var hovered = ImGui.IsItemHovered();
-            var on = i == selected;
-            var max = pos + new Vector2(w, ControlHeight);
-            dl.AddRectFilled(pos, max, U32(on ? SegmentOnBg : hovered ? SegmentHoverBg : SegmentBg), 2f);
-            dl.AddRect(pos, max, U32(on ? Gold : hovered ? GoldDim : SegmentBorder), 2f, on ? 1.5f : 1f);
-            var size = ImGui.CalcTextSize(items[i]);
-            dl.AddText(pos + new Vector2((w - size.X) / 2, (ControlHeight - size.Y) / 2), U32(on ? Gold : Text), items[i]);
-            if (hovered && !on) ImGui.SetMouseCursor(ImGuiMouseCursor.Hand);
+            if (DrawSegment(dl, $"{id}.{i}", items[i], new Vector2(x, y), size, i == selected)) clicked = i;
             x += w + SegmentGap;
         }
 
@@ -558,7 +559,7 @@ internal static class Menu
         dl.AddLine(new Vector2(start.X, bottom), new Vector2(start.X + avail, bottom), U32(Separator), 1f);
         ImGui.SetCursorScreenPos(new Vector2(start.X, bottom + 1));
         ImGui.Dummy(new Vector2(avail, 1));
-        return clicked == selected ? -1 : clicked;
+        return clicked;
     }
 
     /// <summary>A small heading inside a page, for lists: dim text and a line.</summary>

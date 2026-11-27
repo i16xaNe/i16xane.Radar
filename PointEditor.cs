@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using ExileCore.PoEMemory.Components;
+using GameOffsets.Native;
 using Hexa.NET.ImGui;
 using SharpDX;
 using Vector2 = System.Numerics.Vector2;
@@ -72,16 +73,10 @@ public partial class I16xaNeRadar
             .Where(x => x.Pos != null && !string.IsNullOrEmpty(x.Path) && !IgnoredEntityPrefixes.Any(p => x.Path.StartsWith(p)))
             .Select(x => (x.Path, x.Pos.Value));
 
-    private IEnumerable<KeyValuePair<string, List<GameOffsets.Native.Vector2i>>> ZoneTiles() =>
-        _zoneCells.Where(x => !x.Key.StartsWith("Metadata/") || x.Key.EndsWith(".tdt"));
-
     private static float MinDistance(IEnumerable<Vector2> positions, Vector2 grid) =>
-        positions.Select(p => Vector2.Distance(p, grid)).DefaultIfEmpty(float.MaxValue).Min();
+        MathF.Sqrt(positions.Select(p => Vector2.DistanceSquared(p, grid)).DefaultIfEmpty(float.PositiveInfinity).Min());
 
-    private static Vector2 ToVector(GameOffsets.Native.Vector2i v) => new(v.X, v.Y);
-
-    private IEnumerable<(string Name, Vector2[] Centres)> ZoneRooms() =>
-        _rooms.Select(x => (x.Key, x.Value.Select(r => new Vector2((r.MinX + r.MaxX) / 2f, (r.MinY + r.MaxY) / 2f)).ToArray()));
+    private static Vector2 ToVector(Vector2i v) => new(v.X, v.Y);
 
     /// <summary>
     /// Things near the spot that exist in every layout of the zone, or - with a search text -
@@ -95,8 +90,8 @@ public partial class I16xaNeRadar
         search = search?.Trim() ?? "";
 
         var entities = ZoneEntities().GroupBy(x => x.Path).Select(g => (Key: g.Key, Positions: g.Select(x => x.Pos).ToArray()));
-        var tiles = ZoneTiles().Select(x => (x.Key, Positions: x.Value.Select(ToVector).ToArray()));
-        var rooms = ZoneRooms();
+        var tiles = _tiles.Select(x => (x.Key, x.Value));
+        var rooms = _rooms.Select(x => (x.Key, x.Value));
 
         if (search.Length > 0)
         {
@@ -105,15 +100,15 @@ public partial class I16xaNeRadar
                 // the mask itself is the binding
                 var regex = Mask(search);
                 AddMask(BindKind.Entity, entities.Where(x => regex.IsMatch(x.Key)).SelectMany(x => x.Positions));
-                AddMask(BindKind.Tile, tiles.Where(x => regex.IsMatch(x.Key)).SelectMany(x => x.Positions));
-                AddMask(BindKind.Room, rooms.Where(x => regex.IsMatch(x.Name)).SelectMany(x => x.Centres));
+                AddMask(BindKind.Tile, tiles.Where(x => regex.IsMatch(x.Key)).SelectMany(x => x.Value.Select(ToVector)));
+                AddMask(BindKind.Room, rooms.Where(x => regex.IsMatch(x.Key)).SelectMany(x => Centres(x.Value)));
             }
             else
             {
                 bool Has(string s) => s.Contains(search, StringComparison.OrdinalIgnoreCase);
                 result.AddRange(entities.Where(x => Has(x.Key)).Select(x => Make(BindKind.Entity, x.Key, x.Positions))
-                    .Concat(tiles.Where(x => Has(x.Key)).Select(x => Make(BindKind.Tile, x.Key, x.Positions)))
-                    .Concat(rooms.Where(x => Has(x.Name)).Select(x => Make(BindKind.Room, x.Name, x.Centres)))
+                    .Concat(tiles.Where(x => Has(x.Key)).Select(x => Make(BindKind.Tile, x.Key, x.Value.Select(ToVector).ToArray())))
+                    .Concat(rooms.Where(x => Has(x.Key)).Select(x => Make(BindKind.Room, x.Key, Centres(x.Value))))
                     .OrderBy(b => b.Distance)
                     .Take(15));
             }
@@ -127,14 +122,15 @@ public partial class I16xaNeRadar
                 .Take(6));
 
             // terrain tiles; unique ones first, they are the most reliable anchors
-            result.AddRange(tiles.Select(x => Make(BindKind.Tile, x.Key, x.Positions))
-                .Where(b => b.Distance <= radius * 1.4f)
-                .OrderBy(b => b.Found == 1 ? 0 : 1)
+            result.AddRange(tiles.Select(x => (x.Key, x.Value, Distance: MinDistance(x.Value.Select(ToVector), grid)))
+                .Where(t => t.Distance <= radius * 1.4f)
+                .OrderBy(t => t.Value.Length == 1 ? 0 : 1)
                 .ThenBy(b => b.Distance)
-                .Take(8));
+                .Take(8)
+                .Select(t => new Binding(BindKind.Tile, t.Key, t.Value.Select(ToVector).ToArray(), t.Distance, t.Value.Length)));
 
-            foreach (var (name, _) in _rooms.Where(x => x.Value.Any(r => grid.X >= r.MinX && grid.X <= r.MaxX && grid.Y >= r.MinY && grid.Y <= r.MaxY)))
-                result.Add(Make(BindKind.Room, name, ZoneRooms().First(x => x.Name == name).Centres) with { Distance = 0 });
+            foreach (var (name, bounds) in rooms.Where(x => x.Value.Any(r => grid.X >= r.MinX && grid.X <= r.MaxX && grid.Y >= r.MinY && grid.Y <= r.MaxY)))
+                result.Add(new Binding(BindKind.Room, name, Centres(bounds), 0, bounds.Length));
         }
 
         if (current is not { Kind: BindKind.Coordinates } || current.Positions[0] != grid)
@@ -148,6 +144,8 @@ public partial class I16xaNeRadar
         Binding Make(BindKind kind, string key, Vector2[] positions) =>
             new(kind, key, positions, MinDistance(positions, grid), positions.Length);
 
+        static Vector2[] Centres(Room[] bounds) => bounds.Select(r => ToVector(r.Centre)).ToArray();
+
         void AddMask(BindKind kind, IEnumerable<Vector2> positions)
         {
             var list = positions.Distinct().ToArray();
@@ -158,7 +156,13 @@ public partial class I16xaNeRadar
     /// <summary>The nearest unique object or tile, if it is close; otherwise plain coordinates.</summary>
     private static int DefaultBinding(List<Binding> bindings)
     {
-        var unique = bindings.FindIndex(b => !b.Current && b.Kind is BindKind.Entity or BindKind.Tile && b.Found == 1 && b.Distance <= 15);
+        var unique = -1;
+        for (var i = 0; i < bindings.Count; i++)
+        {
+            var b = bindings[i];
+            if (b.Current || b.Kind is not (BindKind.Entity or BindKind.Tile) || b.Found != 1 || b.Distance > 15) continue;
+            if (unique < 0 || b.Distance < bindings[unique].Distance) unique = i;
+        }
         if (unique >= 0) return unique;
         var coordinates = bindings.FindIndex(b => !b.Current && b.Kind == BindKind.Coordinates);
         return coordinates >= 0 ? coordinates : 0;
@@ -273,7 +277,6 @@ public partial class I16xaNeRadar
             Color = point.Color,
             Count = Math.Max(1, point.Count),
             FocusName = false,
-            ScopeEdited = true,
             Mask = point.Area,
             Scope = point.Instance != null ? PointScope.Instance
                 : point.Area == "*" ? PointScope.AllZones
@@ -298,11 +301,15 @@ public partial class I16xaNeRadar
     {
         ed.Selected = Math.Clamp(index, 0, ed.Bindings.Count - 1);
         var b = ed.Binding;
-        if (!b.Current) ed.Count = 1;
+        ed.Count = b.Current ? Math.Max(1, ed.Point?.Count ?? 1) : 1;
         if (!ed.NameEdited) ed.Name = b.Kind == BindKind.Coordinates ? NewPointName(CurrentAreaId) : ShortName(b.Key);
-        if (!ed.ScopeEdited)
+        if (ed.Point == null && !ed.ScopeEdited)
             ed.Scope = b.Kind == BindKind.Coordinates && Settings.CustomPoints.InstanceOnlyByDefault ? PointScope.Instance : PointScope.Zone;
-        if (b.Kind == BindKind.Coordinates && ed.Scope == PointScope.AllZones) ed.Scope = PointScope.Zone;
+        if (b.Kind == BindKind.Coordinates && ed.Scope == PointScope.AllZones)
+        {
+            ed.Scope = PointScope.Zone;
+            ed.ScopeEdited = true;
+        }
     }
 
     #endregion
@@ -322,6 +329,7 @@ public partial class I16xaNeRadar
         var b = ed.Binding;
         var isNew = ed.Point == null;
         var point = ed.Point ?? new CustomPoint();
+        var oldLocation = (point.Bind, point.Key, point.Count, point.X, point.Y, point.Area, point.Instance);
 
         point.Name = string.IsNullOrWhiteSpace(ed.Name)
             ? b.Kind == BindKind.Coordinates ? NewPointName(CurrentAreaId) : ShortName(b.Key)
@@ -329,31 +337,36 @@ public partial class I16xaNeRadar
         point.Color = ed.Color;
         point.Bind = b.Kind;
         point.Key = b.Kind == BindKind.Coordinates ? null : b.Key;
-        // a binding missing from this zone keeps its count
-        point.Count = b.Found > 1 ? Math.Clamp(ed.Count, 1, b.Found) : b.Current && b.Found == 0 ? point.Count : 1;
-        var spot = b.Kind == BindKind.Coordinates && b.Positions.Length > 0 ? b.Positions[0] : ed.Grid;
-        point.X = spot.X;
-        point.Y = spot.Y;
-
-        switch (ed.Scope)
+        point.Count = b.Current ? ed.Count : Math.Clamp(ed.Count, 1, Math.Max(1, b.Found));
+        if (!b.Current)
         {
-            case PointScope.Instance:
-                point.Area = CurrentAreaId;
-                if (point.Instance != CurrentAreaHash) point.CreatedUtc = DateTime.UtcNow;
-                point.Instance = CurrentAreaHash;
-                break;
-            case PointScope.AllZones when b.Kind != BindKind.Coordinates:
-                point.Area = "*";
-                point.Instance = null;
-                break;
-            case PointScope.Mask when !string.IsNullOrWhiteSpace(ed.Mask):
-                point.Area = ed.Mask.Trim();
-                point.Instance = null;
-                break;
-            default:
-                point.Area = CurrentAreaId;
-                point.Instance = null;
-                break;
+            var spot = b.Kind == BindKind.Coordinates ? b.Positions[0] : ed.Grid;
+            point.X = spot.X;
+            point.Y = spot.Y;
+        }
+
+        if (isNew || ed.ScopeEdited)
+        {
+            switch (ed.Scope)
+            {
+                case PointScope.Instance:
+                    point.Area = CurrentAreaId;
+                    if (point.Instance != CurrentAreaHash) point.CreatedUtc = DateTime.UtcNow;
+                    point.Instance = CurrentAreaHash;
+                    break;
+                case PointScope.AllZones when b.Kind != BindKind.Coordinates:
+                    point.Area = "*";
+                    point.Instance = null;
+                    break;
+                case PointScope.Mask when !string.IsNullOrWhiteSpace(ed.Mask):
+                    point.Area = ed.Mask.Trim();
+                    point.Instance = null;
+                    break;
+                default:
+                    point.Area = CurrentAreaId;
+                    point.Instance = null;
+                    break;
+            }
         }
 
         _editor = null;
@@ -363,7 +376,8 @@ public partial class I16xaNeRadar
             return;
         }
 
-        RefreshPoint(point);
+        if (oldLocation != (point.Bind, point.Key, point.Count, point.X, point.Y, point.Area, point.Instance))
+            RefreshPoint(point);
         SaveCustomPoints();
     }
 
@@ -406,10 +420,9 @@ public partial class I16xaNeRadar
         !fieldWasActive && ImGui.IsWindowFocused(ImGuiFocusedFlags.RootAndChildWindows) &&
         (ImGui.IsKeyPressed(ImGuiKey.Enter) || ImGui.IsKeyPressed(ImGuiKey.KeypadEnter));
 
-    /// <summary>Render thread: the point window and the delayed save of edits.</summary>
+    /// <summary>Render thread: the point window.</summary>
     private void DrawPointEditor()
     {
-        FlushCustomPoints();
         var ed = _editor;
         if (ed == null) return;
         if (ed.Point != null && FindPoint(ed.Point.Id) == null)
@@ -515,8 +528,9 @@ public partial class I16xaNeRadar
             var current = ed.Bindings.FirstOrDefault(b => b.Current);
             var selected = ed.Binding;
             ed.Bindings = FindBindings(ed.Grid, search, current);
-            var keep = ed.Bindings.FindIndex(b => b.Kind == selected.Kind && b.Key == selected.Key);
-            ed.Selected = keep >= 0 ? keep : 0;
+            var keep = ed.Bindings.FindIndex(b => b.Kind == selected.Kind && b.Key == selected.Key && b.Current == selected.Current);
+            if (keep >= 0) ed.Selected = keep;
+            else SelectBinding(ed, current != null ? 0 : DefaultBinding(ed.Bindings));
         }
 
         if (ImGui.IsItemHovered())
@@ -575,7 +589,7 @@ public partial class I16xaNeRadar
             ImGui.SameLine();
             ImGui.SetNextItemWidth(160);
             if (ImGui.InputText("##mask", ref ed.Mask, 128)) ed.ScopeEdited = true;
-            if (!string.IsNullOrWhiteSpace(ed.Mask) && !AppliesTo(new CustomPoint { Area = ed.Mask.Trim() }, CurrentAreaId, 0))
+            if (!string.IsNullOrWhiteSpace(ed.Mask) && !MatchesBinding(ed.Mask.Trim(), CurrentAreaId))
                 ImGui.TextColored(new Vector4(1f, 0.65f, 0.4f, 1f), T("Маска не подходит к текущей зоне - здесь точки не будет", "The mask does not match this zone - the point will not show here"));
         }
 

@@ -12,6 +12,7 @@ public partial class I16xaNeRadar
 {
     private string _pointFilter = "";
     private string _confirmDeleteId;
+    private bool _confirmReset;
 
     private void DrawPointsPage()
     {
@@ -76,21 +77,16 @@ public partial class I16xaNeRadar
         DrawAllPoints();
     }
 
-    /// <summary>A heading of a list on the points page.</summary>
-    private static void Section(string title) => Menu.Heading(title);
-
     /// <summary>A tooltip for the item just drawn.</summary>
     private static void Tip(string tip)
     {
         if (tip != null && ImGui.IsItemHovered()) Menu.Tip(tip);
     }
 
-    private bool _confirmReset;
-
     /// <summary>The shipped set follows the language: Russian names or the original English ones.</summary>
     private void DrawDefaultSetReset()
     {
-        Section(T("Стандартный набор точек", "Default point set"));
+        Menu.Heading(T("Стандартный набор точек", "Default point set"));
         ImGui.TextWrapped(T(
             "У каждого языка свой список точек: при смене языка список переключается. Русский начинается с набора с русскими названиями, English - с исходного английского. " +
             "Кнопка ниже возвращает список этого языка к стандартному набору.",
@@ -121,7 +117,7 @@ public partial class I16xaNeRadar
     private void DrawZonePoints()
     {
         var points = CustomPointsInArea();
-        Section($"{T("Точки этой зоны", "Points in this zone")} ({points.Count}) - {CurrentAreaId}");
+        Menu.Heading($"{T("Точки этой зоны", "Points in this zone")} ({points.Count}) - {CurrentAreaId}");
         if (ImGui.Button(T("+ Новая точка у персонажа", "+ New point at player"))) OpenNewPoint(GetPlayerGrid(), ImGui.GetMousePos());
         if (points.Count == 0) ImGui.TextDisabled(T("В этой зоне точек пока нет.", "No points in this zone yet."));
         foreach (var point in points.OrderBy(p => !p.Enabled).ThenBy(p => p.Name))
@@ -132,7 +128,7 @@ public partial class I16xaNeRadar
     {
         List<CustomPoint> all;
         lock (_customLock) all = _customPoints.ToList();
-        Section($"{T("Все точки", "All points")} ({all.Count})");
+        Menu.Heading($"{T("Все точки", "All points")} ({all.Count})");
 
         ImGui.SetNextItemWidth(ItemWidth);
         ImGui.InputTextWithHint("##pointFilter", T("Фильтр: название, зона или привязка", "Filter: name, zone or binding"), ref _pointFilter, 64);
